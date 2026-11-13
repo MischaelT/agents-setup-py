@@ -1,0 +1,99 @@
+#!/bin/bash
+# Usage: sandbox-host-run <app-name> <request-line>
+# Runs on the host. The host-run loop of sandbox-app calls it for every request that a sandboxed
+# program sends with the host-run command (see SANDBOX-BWRAP.md).
+# <request-line> comes from the sandbox, so it is untrusted: <id> TAB <working folder> TAB <command line>.
+# It checks the request, shows the command in a dialog, and runs it on the host only after you type
+# your sudo password. sudo only proves that you are there: the command runs as you, not as root.
+# Everything else is refused: a bad request, no zenity, sudo without a password (NOPASSWD), a
+# closed or timed-out dialog, a wrong password. Each decision is appended to
+# ~/.sandbox/<app-name>/host-run.log.
+# Prints the reply for the sandbox: the request id, the exit status, then the output (at most 64 KiB).
+set -uo pipefail
+
+app_name=$1
+request_line=$2
+
+max_command_length=500
+max_output_bytes=65536
+command_timeout_seconds=300
+dialog_timeout_seconds=120
+refused_exit_status=77
+
+audit_log="$HOME/.sandbox/$app_name/host-run.log"
+
+# matches <extended regex> <text>: byte-wise, so that non-ASCII text never matches a range
+matches() {
+  printf '%s' "$2" | LC_ALL=C grep -qE "$1"
+}
+
+is_printable_ascii() {
+  ! printf '%s' "$1" | LC_ALL=C grep -q '[^[:print:]]'
+}
+
+audit() {
+  printf '%s %s %s\n' "$(date -Is)" "$app_name" "$1" >> "$audit_log"
+}
+
+# reply <exit status> <output>
+reply() {
+  printf '%s\n%s\n%s\n' "$request_id" "$1" "$2"
+}
+
+# refuse <reason>: tells the sandbox and ends. The pause slows down a program that keeps asking.
+refuse() {
+  audit "refused ($1) cwd=${working_folder@Q} cmd=${command_line@Q}"
+  reply "$refused_exit_status" "host-run: refused, $1"
+  sleep 3
+  exit 0
+}
+
+tab_count=$(printf '%s' "$request_line" | tr -cd '\t' | wc -c)
+request_id=${request_line%%$'\t'*}
+folder_and_command=${request_line#*$'\t'}
+working_folder=${folder_and_command%%$'\t'*}
+command_line=${folder_and_command#*$'\t'}
+
+if [ "$tab_count" -ne 2 ] || ! matches '^[0-9A-Za-z-]{1,40}$' "$request_id"; then
+  audit "dropped (malformed request)"
+  exit 1
+fi
+if [ -z "$command_line" ] || [ "${#command_line}" -gt "$max_command_length" ] || ! is_printable_ascii "$command_line"; then
+  refuse "the command must be 1 to $max_command_length printable ASCII characters on one line"
+fi
+if ! is_printable_ascii "$working_folder"; then
+  refuse "the working folder has characters that are not printable ASCII"
+fi
+
+resolved_folder=$(realpath -e -- "$working_folder" 2>/dev/null) || refuse "the working folder does not exist on the host"
+case "$resolved_folder/" in
+  "$HOME/github/"*|"$HOME/_proj/"*) ;;
+  *) refuse "the working folder must be under ~/github or ~/_proj" ;;
+esac
+
+command -v zenity > /dev/null || refuse "zenity is not installed on the host"
+# With NOPASSWD sudo does not ask for a password, so it would confirm nothing.
+if sudo -n -k -v 2> /dev/null; then
+  refuse "sudo does not ask for a password on this machine, so it cannot confirm anything"
+fi
+
+dialog_text=$(printf 'Sandbox "%s" wants to run this command on the HOST\nin %s:\n\n%s\n\nIt runs as you, with your real home folder and environment. Approve only if you recognise it.' \
+  "$app_name" "$resolved_folder" "$command_line" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g')
+sudo_password=$(zenity --forms --title="Run on the host?" --text="$dialog_text" \
+  --add-password="sudo password to approve" --timeout="$dialog_timeout_seconds" 2> /dev/null) \
+  || refuse "the dialog was closed or timed out"
+if ! printf '%s\n' "$sudo_password" | sudo -S -k -p '' -v 2> /dev/null; then
+  sudo_password=""
+  refuse "wrong sudo password"
+fi
+sudo_password=""
+sudo -k
+audit "approved cwd=${resolved_folder@Q} cmd=${command_line@Q}"
+
+output_file=$(mktemp "$HOME/.sandbox/$app_name/.host-run-output.XXXXXX")
+( cd "$resolved_folder" && timeout "$command_timeout_seconds" bash -c "$command_line" < /dev/null > "$output_file" 2>&1 )
+exit_status=$?
+command_output=$(head -c "$max_output_bytes" "$output_file" | LC_ALL=C tr -d '\000')
+rm -f "$output_file"
+audit "ran, exit status $exit_status"
+reply "$exit_status" "$command_output"

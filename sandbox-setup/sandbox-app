@@ -1,0 +1,253 @@
+#!/bin/bash
+# Usage: sandbox-app [--tray] [--host-run] <app-name> <command> [args...]
+#   --tray      gives the app a filtered session bus that carries only its tray icon
+#   --host-run  gives the app the command host-run, which runs one command on the host after
+#               you approve it with your sudo password
+set -euo pipefail
+
+tray=false
+host_run=false
+while [ "${1:-}" = --tray ] || [ "${1:-}" = --host-run ]; do
+  case "$1" in
+    --tray) tray=true ;;
+    --host-run) host_run=true ;;
+  esac
+  shift
+done
+
+app_name=$1
+shift 1
+
+# app_dir holds the wrapper's own files and is never mounted in the sandbox.
+# Only home_dir, inside it, becomes the app's $HOME.
+app_dir="$HOME/.sandbox/$app_name"
+home_dir="$app_dir/home"
+mkdir -p "$home_dir" "$app_dir/bin"
+
+# Window buttons: on Wayland GTK takes the button layout from GSettings and ignores settings.ini.
+# The fake home has no desktop settings, so GTK falls back to a close button only. The keyfile
+# backend (GSETTINGS_BACKEND below) reads this file instead. An existing button-layout is kept.
+settings_keyfile="$home_dir/.config/glib-2.0/settings/keyfile"
+if ! grep -qs '^button-layout=' "$settings_keyfile"; then
+  mkdir -p "${settings_keyfile%/*}"
+  printf "[org/gnome/desktop/wm/preferences]\nbutton-layout='icon:minimize,maximize,close'\n" >> "$settings_keyfile"
+fi
+
+# Already running: pass this launch (for example the claude:// sign-in link) to a listener
+# inside the running sandbox, so the app's single-instance hand-off reaches the running copy.
+info_file="$app_dir/.bwrap-info.json"
+relay_fifo="$app_dir/.launch-relay"
+if [ -s "$info_file" ] && [ -p "$relay_fifo" ]; then
+  running_pid=$(grep -o '"child-pid": *[0-9]*' "$info_file" | grep -o '[0-9]*$')
+  if [ -n "$running_pid" ] && [ -d "/proc/$running_pid" ]; then
+    if printf '%s\0' "$@" '' | timeout 3 tee "$relay_fifo" > /dev/null; then
+      exit 0
+    fi
+    echo "sandbox-app: running sandbox did not answer, starting a new one" >&2
+  fi
+fi
+[ -p "$relay_fifo" ] || mkfifo "$relay_fifo"
+
+# listener inside the sandbox: runs each relayed launch command in the sandbox's own namespaces
+cat > "$app_dir/bin/relay-listener" <<'LISTENER'
+#!/bin/bash
+fifo="$XDG_RUNTIME_DIR/launch-relay"
+while true; do
+  launch_args=()
+  while IFS= read -r -d '' arg; do
+    [ -z "$arg" ] && break
+    launch_args+=("$arg")
+  done < "$fifo"
+  [ "${#launch_args[@]}" -gt 0 ] && "${launch_args[@]}" &
+done
+LISTENER
+chmod +x "$app_dir/bin/relay-listener"
+
+# starter inside the sandbox: forks <pid-shift> throw-away processes so that the app gets a process
+# id of its own (see the tray block below), starts the relay listener, then runs the app. It does
+# not exec the app, because the app would then keep this shell's pid.
+cat > "$app_dir/bin/start-app" <<'STARTER'
+#!/bin/bash
+for ((i = 0; i < $1; i++)); do /bin/true; done
+shift
+/sandbox-bin/relay-listener &
+"$@"
+STARTER
+chmod +x "$app_dir/bin/start-app"
+
+# xdg-open inside the sandbox: writes the link into the link pipe, nothing else
+cat > "$app_dir/bin/xdg-open" <<'SHIM'
+#!/bin/sh
+printf '%s\n' "$1" | timeout 3 tee "$XDG_RUNTIME_DIR/open-url" > /dev/null
+SHIM
+chmod +x "$app_dir/bin/xdg-open"
+
+# host-run inside the sandbox, only with --host-run: sends one request through the host-run pipe and
+# prints the answer of the host. The request id keeps an answer meant for an earlier request
+# apart from the one for this request; the lock lets one request wait at a time.
+if $host_run; then
+  cat > "$app_dir/bin/host-run" <<'CLIENT'
+#!/bin/bash
+# Usage: host-run '<command line>'
+# Asks the host to run one command line outside the sandbox, in the current folder. The host shows
+# the command in a dialog and runs it only after you type your sudo password. Prints the output
+# of the command and exits with its status. Exit status 77 means the host refused.
+[ $# -eq 1 ] || { echo "Usage: host-run '<command line>'" >&2; exit 2; }
+request_id="$$-$RANDOM"
+exec 9> "$XDG_RUNTIME_DIR/host-run.lock"
+flock -w 600 9 || { echo "host-run: another request is still waiting" >&2; exit 1; }
+printf '%s\t%s\t%s\n' "$request_id" "$PWD" "$1" | timeout 5 tee "$XDG_RUNTIME_DIR/host-run" > /dev/null \
+  || { echo "host-run: the host did not take the request" >&2; exit 1; }
+while true; do
+  reply=$(timeout 600 cat "$XDG_RUNTIME_DIR/host-run-reply") \
+    || { echo "host-run: no answer from the host" >&2; exit 1; }
+  [ "${reply%%$'\n'*}" = "$request_id" ] && break
+done
+status_and_output=${reply#*$'\n'}
+exit_status=${status_and_output%%$'\n'*}
+case "$status_and_output" in
+  *$'\n'*) command_output=${status_and_output#*$'\n'} ;;
+  *) command_output="" ;;
+esac
+[ -z "$command_output" ] || printf '%s\n' "$command_output"
+[[ $exit_status =~ ^[0-9]+$ ]] || exit_status=1
+exit "$exit_status"
+CLIENT
+  chmod +x "$app_dir/bin/host-run"
+else
+  rm -f "$app_dir/bin/host-run"
+fi
+
+# link pipe: the check runs here on the host, outside the sandbox, so the app cannot skip it.
+# Only a single-line http(s) link without spaces or control characters reaches the browser.
+open_url_fifo="$XDG_RUNTIME_DIR/sandbox-$app_name-open-url.$$"
+mkfifo -m 600 "$open_url_fifo"
+(
+  while true; do
+    url=""
+    IFS= read -r url < "$open_url_fifo" || true
+    case "$url" in
+      *[[:space:][:cntrl:]]*) continue ;;
+      http://?*|https://?*) xdg-open "$url" > /dev/null 2>&1 & ;;
+    esac
+  done
+) &
+open_url_pid=$!
+
+# host-run pipes, only with --host-run: the sandbox sends a request, a loop here on the host hands it
+# to ~/bin/sandbox-host-run, and the answer goes back through the reply pipe. The checks and the sudo
+# confirmation are in that script, outside the sandbox, so the app cannot skip them. Requests are
+# handled one at a time.
+host_run_pid=""
+host_run_fifo="$XDG_RUNTIME_DIR/sandbox-$app_name-host-run.$$"
+host_run_reply_fifo="$XDG_RUNTIME_DIR/sandbox-$app_name-host-run-reply.$$"
+if $host_run; then
+  [ -x "$HOME/bin/sandbox-host-run" ] || {
+    echo "sandbox-app: --host-run needs $HOME/bin/sandbox-host-run, run scripts/install-wrapper.sh" >&2
+    exit 1
+  }
+  mkfifo -m 600 "$host_run_fifo" "$host_run_reply_fifo"
+  (
+    while true; do
+      request_line=""
+      IFS= read -r request_line < "$host_run_fifo" || true
+      [ -n "$request_line" ] || continue
+      host_reply=$("$HOME/bin/sandbox-host-run" "$app_name" "$request_line" || true)
+      printf '%s\n' "$host_reply" | timeout 10 tee "$host_run_reply_fifo" > /dev/null || true
+    done
+  ) &
+  host_run_pid=$!
+fi
+
+dbus_proxy_pid=""
+dbus_proxy_socket="$XDG_RUNTIME_DIR/sandbox-$app_name-bus.$$"
+trap 'kill "$open_url_pid" ${dbus_proxy_pid:+"$dbus_proxy_pid"} ${host_run_pid:+"$host_run_pid"} 2>/dev/null; rm -f "$open_url_fifo" "$dbus_proxy_socket" "$host_run_fifo" "$host_run_reply_fifo"' EXIT
+
+# tray icon, only with --tray: the sandbox has no session bus, so the app cannot show one by
+# itself. xdg-dbus-proxy runs here on the host and gives it a filtered bus instead: the app may
+# talk to the tray host and own its own tray names, and every other call is dropped.
+# Chromium names the tray org.freedesktop.StatusNotifierItem-<pid>-<number>, with the pid the app
+# has inside the sandbox. Two apps cannot own one name, and every sandbox would start its app at
+# the same pid, so start-app forks tray_pid_shift throw-away processes first, a different number
+# per sandbox name. Inside, start-app is pid 2, the throw-away processes are 3 to shift + 2, the
+# relay listener is shift + 3, and the app is shift + 4.
+tray_pid_shift=0
+if $tray; then
+  tray_pid_shift=$(( $(printf '%s' "$app_name" | cksum | cut -d' ' -f1) % 200 ))
+  tray_app_pid=$((tray_pid_shift + 4))
+  dbus_proxy_args=(--filter --talk=org.kde.StatusNotifierWatcher)
+  for tray_number in 1 2 3 4 5; do
+    dbus_proxy_args+=("--own=org.freedesktop.StatusNotifierItem-$tray_app_pid-$tray_number")
+  done
+  xdg-dbus-proxy "${DBUS_SESSION_BUS_ADDRESS:-unix:path=$XDG_RUNTIME_DIR/bus}" \
+    "$dbus_proxy_socket" "${dbus_proxy_args[@]}" &
+  dbus_proxy_pid=$!
+  for _ in $(seq 50); do
+    [ -S "$dbus_proxy_socket" ] && break
+    kill -0 "$dbus_proxy_pid" 2>/dev/null || break
+    sleep 0.1
+  done
+  [ -S "$dbus_proxy_socket" ] || echo "sandbox-app: $app_name starts without a tray icon, xdg-dbus-proxy did not start" >&2
+fi
+
+bwrap_args=(
+  --unshare-all --share-net --die-with-parent --new-session
+  --clearenv
+
+  # system files, read-only
+  --ro-bind /usr /usr
+  --symlink usr/bin /bin --symlink usr/sbin /sbin
+  --symlink usr/lib /lib --symlink usr/lib64 /lib64
+  --ro-bind /etc /etc
+  --ro-bind /sys /sys
+  --proc /proc --dev /dev --tmpfs /tmp
+  --dev-bind-try /dev/dri /dev/dri
+
+  # /etc/resolv.conf is a symlink into /run/systemd/resolve; without it DNS fails
+  --ro-bind-try /run/systemd/resolve /run/systemd/resolve
+
+  # private fake home, then the only two real folders the app may use
+  --bind "$home_dir" "$HOME"
+  --bind "$HOME/github" "$HOME/github"
+  --bind "$HOME/_proj" "$HOME/_proj"
+
+  # display: Wayland socket only, no session D-Bus; plus the link pipe and the relay pipe
+  --tmpfs "$XDG_RUNTIME_DIR"
+  --ro-bind "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY" "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY"
+  --bind "$open_url_fifo" "$XDG_RUNTIME_DIR/open-url"
+  --bind "$relay_fifo" "$XDG_RUNTIME_DIR/launch-relay"
+
+  # the wrapper's scripts, read-only and outside $HOME, so the app cannot replace them
+  --ro-bind "$app_dir/bin" /sandbox-bin
+
+  # the only environment variables the app gets
+  --setenv HOME "$HOME"
+  --setenv USER "$USER"
+  --setenv PATH "/sandbox-bin:$HOME/bin:$HOME/.local/bin:$HOME/.bun/bin:/usr/local/bin:/usr/bin:/bin"
+  --setenv LANG "${LANG:-C.UTF-8}"
+  --setenv GSETTINGS_BACKEND keyfile
+  --setenv XDG_RUNTIME_DIR "$XDG_RUNTIME_DIR"
+  --setenv WAYLAND_DISPLAY "$WAYLAND_DISPLAY"
+  --chdir "$HOME/github"
+)
+
+# apps installed under /opt
+[ -d /opt ] && bwrap_args+=(--ro-bind /opt /opt)
+
+# the host-run pipes, with --host-run
+if $host_run; then
+  bwrap_args+=(
+    --bind "$host_run_fifo" "$XDG_RUNTIME_DIR/host-run"
+    --bind "$host_run_reply_fifo" "$XDG_RUNTIME_DIR/host-run-reply"
+  )
+fi
+
+# the filtered bus, if its proxy started
+if [ -S "$dbus_proxy_socket" ]; then
+  bwrap_args+=(
+    --bind "$dbus_proxy_socket" "$XDG_RUNTIME_DIR/bus"
+    --setenv DBUS_SESSION_BUS_ADDRESS "unix:path=$XDG_RUNTIME_DIR/bus"
+  )
+fi
+
+bwrap --info-fd 3 "${bwrap_args[@]}" /sandbox-bin/start-app "$tray_pid_shift" "$@" 3> "$info_file"

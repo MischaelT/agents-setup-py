@@ -1,0 +1,10 @@
+abi <abi/4.0>,
+include <tunables/global>
+
+# Lets /usr/bin/bwrap create user namespaces when
+# kernel.apparmor_restrict_unprivileged_userns=1 (needed by sandbox-app).
+profile bwrap /usr/bin/bwrap flags=(unconfined) {
+  userns,
+
+  include if exists <local/bwrap>
+}

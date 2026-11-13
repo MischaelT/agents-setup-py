@@ -1,0 +1,34 @@
+#!/bin/bash
+# Usage: sandbox-stop <app-name>
+# Stops the sandbox <app-name> and every process in it. Run it on the host, not inside a sandbox.
+# The sandbox has no session bus, so the programs cannot show a tray icon. A program that hides
+# to the tray on close then keeps running with no way to quit it. This is that way.
+# Only SIGKILL from outside reaches the first process of a PID namespace, and when that process
+# dies the kernel kills the rest of the namespace.
+set -euo pipefail
+
+[ $# -eq 1 ] || { echo "Usage: ${0##*/} <app-name>" >&2; exit 2; }
+
+app_name=$1
+app_dir="$HOME/.sandbox/$app_name"
+info_file="$app_dir/.bwrap-info.json"
+
+sandbox_pid=""
+if [ -s "$info_file" ]; then
+  sandbox_pid=$(grep -o '"child-pid": *[0-9]*' "$info_file" | grep -o '[0-9]*$' || true)
+fi
+
+# The info file outlives the sandbox, so its pid can be stale or reused by another program.
+# Kill only a bwrap process that was started with this sandbox's fake home.
+is_this_sandbox() {
+  [ -n "$sandbox_pid" ] && [ -r "/proc/$sandbox_pid/cmdline" ] || return 1
+  [ "$(cat "/proc/$sandbox_pid/comm")" = bwrap ] || return 1
+  tr '\0' '\n' < "/proc/$sandbox_pid/cmdline" | grep -qxF "$app_dir/home"
+}
+
+if is_this_sandbox; then
+  kill -KILL "$sandbox_pid"
+  echo "$app_name: stopped"
+else
+  echo "$app_name: not running"
+fi

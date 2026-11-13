@@ -1,16 +1,62 @@
 # agents-setup (Python, cross-platform)
 
 Make this machine's AI-agent skills, plugins and global instructions match one file, `manifest.yaml`.
-Works on Linux, macOS and Windows. Port of the bash version (`sync.sh`, `update.sh`); the manifest format is identical,
-so a manifest from the bash version works here without changes.
+Works on Linux, macOS and Windows.
 
-## Install and run
+## Install
+
+Requires **Python 3.13+** and **git**. Install it **in editable mode from a clone** (the default `--root` is the checkout, so
+`manifest.yaml`, `skills/` and `vendor/` are read from the folder you cloned).
+
+### macOS (Homebrew)
+Homebrew's Python is "externally managed" (PEP 668), so a plain `pip install -e .` fails with `externally-managed-environment`,
+and even where it works the `agents-setup` script may land in a folder that is not on `PATH` (`zsh: command not found: agents-setup`).
+Use `pipx`, which isolates the tool and puts it on `PATH`:
+
 ```bash
-python -m pip install -e .          # needs Python 3.13+ and git; installs PyYAML
-agents-setup --dry-run              # show what would change
+brew install python pipx git uv      # uv is needed by the `ruff` tool in manifest.yaml; skip what you already have; check: python3 --version  (3.13+)
+pipx ensurepath                       # adds ~/.local/bin to PATH
+exec zsh -l                           # reload the shell (or open a new terminal tab)
+
+git clone <this-repo-url> && cd agents-setup-py
+pipx install --editable .
+agents-setup --dry-run
+```
+
+Do not use `--break-system-packages` or `sudo pip`.
+
+### Alternative: virtualenv (any OS, no pipx)
+```bash
+python3 -m venv .venv
+.venv/bin/pip install -e .            # Windows: .venv\Scripts\pip install -e .
+.venv/bin/agents-setup --dry-run      # or: source .venv/bin/activate, then just: agents-setup --dry-run
+```
+
+### Linux / Windows
+`pipx install --editable .` works the same way (`python -m pip install pipx`, then `pipx ensurepath`).
+
+### Without installing
+```bash
+python3 -m venv .venv && .venv/bin/pip install pyyaml
+.venv/bin/python -m agents_setup --dry-run
+```
+
+### Troubleshooting
+| Symptom | Fix |
+|---|---|
+| `zsh: command not found: agents-setup` | Run `pipx ensurepath`, then open a new terminal. Check with `which agents-setup`. With a venv, call `.venv/bin/agents-setup` or activate it. |
+| `error: externally-managed-environment` | Use `pipx` or a venv (above), not system `pip`. |
+| `requires a different Python` / needs `>=3.13` | `brew install python`, then `pipx install --force --python python3.13 --editable .` (use the version you have, 3.13 or newer). |
+| `no such file or directory: env/bin/agents-setup` | The venv exists but the package was never installed into it (creating a venv does not install anything). Run `env/bin/pip install -e .` from the repo folder (use your venv's folder name), then retry. |
+| `failed: tool ruff` (or any `tool:` entry) | The tool's `run:` command failed; the one in `manifest.yaml` uses `uv`. `brew install uv`, then re-run `agents-setup` (failed tools are retried; successful ones are not). Remove the entry from `tools:` if you don't want it. |
+| `git: command not found` | `xcode-select --install` or `brew install git`. |
+| `claude` / `codex` not found during sync | Install those CLIs and make sure they are on `PATH`; plugin steps need them. |
+
+## Run
+```bash
+agents-setup --dry-run              # show what would change (changes nothing)
 agents-setup                        # apply the manifest (same as: agents-setup sync)
 ```
-Without installing: `python -m agents_setup ...` from this folder (needs `pip install pyyaml`).
 
 | Command | What it does |
 |---|---|
@@ -24,7 +70,7 @@ Without installing: `python -m agents_setup ...` from this folder (needs `pip in
 `AGENTS_MANIFEST=/path/manifest.yaml` overrides the manifest file.
 
 ## Manifest
-Same schema as the bash version; see the comments in `manifest.yaml`. Top-level keys: `skills` (grouped by repo, one pinned commit
+See the comments in `manifest.yaml`. Top-level keys: `skills` (grouped by repo, one pinned commit
 per group), `config` (`mode: link` or `import`), `claude_plugins`, `codex_plugins`, `tools`. Comments survive `add` and `update`.
 Own skills dropped into `skills/{shared,claude,codex}/<name>/SKILL.md` are linked without a manifest entry.
 
@@ -48,8 +94,3 @@ python -m pytest -q
 ```
 Offline: upstream repos are local git repos, `claude` and `codex` are fakes (`tests/fakes`), HOME is a scratch folder.
 CI runs the suite on Ubuntu, macOS and Windows (`.github/workflows/test.yml`).
-
-## Moving from the bash version
-Copy your `manifest.yaml`, `config/`, `skills/` and `vendor/` here (or use `--root`). Run `agents-setup --dry-run` first; with an
-unchanged manifest it plans the same actions as `./sync.sh --dry-run`. Existing links and the generated `~/.claude/CLAUDE.md` are
-recognised as yours only if they appear in `managed.txt`; the bash version keeps it in the same format and location on Linux.
