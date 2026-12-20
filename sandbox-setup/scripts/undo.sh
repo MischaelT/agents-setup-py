@@ -2,8 +2,10 @@
 # Usage: undo.sh [--apparmor] [--delete-data]
 # Removes the launchers and the wrapper. The fake homes stay.
 #   (default)      removes the four .desktop files in ~/.local/share/applications and
-#                  ~/bin/sandbox-app, ~/bin/sandbox-stop and ~/bin/sandbox-host-run
-#   --apparmor     also unloads and deletes /etc/apparmor.d/bwrap (uses sudo)
+#                  ~/bin/sandbox-app, ~/bin/sandbox-stop, ~/bin/sandbox-host-run and
+#                  ~/bin/sandbox-tray-bridge
+#   --apparmor     also unloads and deletes /etc/apparmor.d/bwrap and /etc/apparmor.d/nsenter
+#                  (uses sudo)
 #   --delete-data  also deletes ~/.sandbox: the sign-in data, settings, extensions and tool
 #                  copies of all sandboxes. This is permanent, so the script asks you to type
 #                  "delete" first.
@@ -25,13 +27,18 @@ rm -f "$user_apps_dir/com.anthropic.Claude.desktop" \
       "$user_apps_dir/com.microsoft.VSCode.desktop" \
       "$user_apps_dir/com.microsoft.VSCode.UrlHandler.desktop"
 update-desktop-database "$user_apps_dir"
-rm -f "$HOME/bin/sandbox-app" "$HOME/bin/sandbox-stop" "$HOME/bin/sandbox-host-run"
-echo "removed launchers, $HOME/bin/sandbox-app, $HOME/bin/sandbox-stop and $HOME/bin/sandbox-host-run"
+rm -f "$HOME/bin/sandbox-app" "$HOME/bin/sandbox-stop" "$HOME/bin/sandbox-host-run" \
+      "$HOME/bin/sandbox-tray-bridge"
+echo "removed launchers and the sandbox-* files in $HOME/bin"
 
 if $remove_apparmor; then
-  sudo apparmor_parser -R /etc/apparmor.d/bwrap
-  sudo rm /etc/apparmor.d/bwrap
-  echo "removed /etc/apparmor.d/bwrap"
+  for profile_name in bwrap nsenter; do
+    if [ -e "/etc/apparmor.d/$profile_name" ]; then
+      sudo apparmor_parser -R "/etc/apparmor.d/$profile_name"
+      sudo rm "/etc/apparmor.d/$profile_name"
+      echo "removed /etc/apparmor.d/$profile_name"
+    fi
+  done
 fi
 
 if $delete_data; then

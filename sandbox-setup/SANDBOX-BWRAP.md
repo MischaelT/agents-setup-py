@@ -39,9 +39,9 @@ are relative to this folder.
 | Script | Section | What it does |
 |---|---|---|
 | `install-apparmor-profile.sh` | 2 | Lets `/usr/bin/bwrap` create user namespaces (uses sudo). |
-| `install-wrapper.sh` | 3 | Installs the wrapper `sandbox-app`, the kill command `sandbox-stop` and `sandbox-host-run` (the host side of the optional `--host-run`) into `~/bin`. |
-| `run-app.sh [--host-run] <claude\|chatgpt\|vscode> [folder]` | 4 | Starts one program in its sandbox from a terminal. |
-| `install-launchers.sh <claude\|chatgpt\|vscode\|all> [--host-run]` | 5, 6 | Makes the normal icons and `vscode://` links start the sandbox. |
+| `install-wrapper.sh` | 3 | Installs the wrapper `sandbox-app`, the kill command `sandbox-stop`, `sandbox-host-run` (the host side of `host-run`) and `sandbox-tray-bridge` (the tray icon) into `~/bin`. |
+| `run-app.sh [--no-host-run] <claude\|chatgpt\|vscode> [folder]` | 4 | Starts one program in its sandbox from a terminal. |
+| `install-launchers.sh <claude\|chatgpt\|vscode\|all>` | 5, 6 | Makes the normal icons and `vscode://` links start the sandbox. |
 | `copy-data.sh <claude\|chatgpt\|vscode> [--no-tools\|--tools-only]` | 7, step 1 | Copies app data and command-line tools into a fake home. |
 | `copy-claude-files.sh <claude\|vscode>` | 7, step 2 | Copies `~/.claude` (with skills and plugins) and `~/.claude.json`. |
 | `copy-codex-files.sh <chatgpt\|vscode>` | 7, step 3 | Copies `~/.codex` and `~/.agents` (Codex skills). |
@@ -57,6 +57,8 @@ are relative to this folder.
 - A default browser, which `xdg-open` on your host starts for links.
 - `xdg-dbus-proxy` (`/usr/bin/xdg-dbus-proxy`) and a tray host such as Plasma, for the tray icon
   of the Claude and ChatGPT apps. Without the proxy they start without a tray icon.
+- `dbus-daemon`, `gdbus`, `gnome-keyring-daemon` and, for the tray, the system Python with `gi`
+  (`python3-gi`). They run inside the sandbox from the read-only `/usr`.
 - On systems with `kernel.apparmor_restrict_unprivileged_userns=1` (KDE neon, Ubuntu 24.04
   and newer), an AppArmor profile for `bwrap`. Without it a desktop launch fails with
   `bwrap: setting up uid map: Permission denied`.
@@ -80,7 +82,7 @@ scripts/install-wrapper.sh
 ```
 
 It copies the file to `~/bin/sandbox-app` and makes it executable. It also installs
-`sandbox-stop` (see "Stop a program" below) and `sandbox-host-run` (see "Run one command on the
+`sandbox-stop` (see "Stop a program" below) and `sandbox-host-run` (see "Run commands on the
 host" below). Make sure `~/bin` is on your `PATH`, or call the scripts by their full path. To change the wrapper, edit `sandbox-app` in this folder and run the
 install script again.
 
@@ -107,17 +109,22 @@ What it does:
   scripts are mounted read-only at `/sandbox-bin`, and the relay pipe at
   `$XDG_RUNTIME_DIR/launch-relay`.
 - Display: only the Wayland socket and `/dev/dri` (GPU).
-- Session bus: none, except for the tray (next point). The program cannot reach the desktop
-  portal or any other service on your session bus, so it cannot ask the desktop to start other
-  programs.
+- Session bus: a private one inside the sandbox. The program cannot reach your session bus, the
+  desktop portal or any other service on it, so it cannot ask the desktop to start other
+  programs. The private bus starts no service on demand. It carries a keyring of its own
+  (section 8) and, with `--tray`, the tray bridge.
 - Tray: the Claude and ChatGPT launchers start the wrapper with `--tray`. The wrapper then starts
-  `xdg-dbus-proxy` on the host and mounts its socket in the sandbox as the session bus. The filter
-  lets the program talk only to `org.kde.StatusNotifierWatcher` (the tray host of Plasma) and own
-  only `org.freedesktop.StatusNotifierItem-<pid>-1` to `-5`. Every other call and name is refused.
-  Chromium puts its own process id in the tray name, and two apps cannot own one name, so the
-  wrapper starts each app at a different process id inside its sandbox (the number comes from the
-  sandbox name). Without `--tray` there is no bus at all, as for VS Code.
-- Links: the sandbox gets its own `xdg-open`. It writes the link into a pipe. A loop in the
+  `xdg-dbus-proxy` on the host and mounts its socket in the sandbox as a second bus,
+  `$XDG_RUNTIME_DIR/tray-bus`. The filter lets the sandbox talk only to
+  `org.kde.StatusNotifierWatcher` (the tray host of Plasma) and own only
+  `org.freedesktop.StatusNotifierItem-<number>-1` to `-5`. Every other call and name is refused.
+  The number comes from the sandbox name, so two sandboxes do not collide. `sandbox-tray-bridge`,
+  inside the sandbox, acts as the tray host on the private bus and copies each tray icon of the
+  program to the filtered bus. On the way it paints the icon green, so a sandboxed app is told
+  apart from an unsandboxed copy, and adds a "Quit sandbox" entry to the tray menu (see "Stop a
+  program" below).
+- Links: the sandbox gets its own `xdg-open`, both on `PATH` and mounted over
+  `/usr/bin/xdg-open`, so absolute-path calls also use the relay. It writes the link into a pipe. A loop in the
   wrapper, outside the sandbox, reads the pipe and starts your browser only for a one-line
   `http(s)` link without spaces. Every other link is dropped. The check cannot be skipped
   from inside, because the pipe is the only way out.
@@ -125,12 +132,12 @@ What it does:
   command to a pipe, and a listener inside the running sandbox runs it there. This is what
   makes single-instance hand-off work, for example the `claude://` sign-in link or a second
   VS Code window.
-- Host commands (optional, `--host-run`): the sandbox gets one more pipe, to a loop in the
-  wrapper outside the sandbox, and a `host-run` command that writes into it. Without the flag
-  there is no such pipe and no such command. See "Run one command on the host" below.
+- Host commands (on unless `--no-host-run`): the sandbox gets one more pipe, to a loop in the
+  wrapper outside the sandbox, and a `host-run` command that writes into it. With the flag there
+  is no such pipe and no such command. See "Run commands on the host" below.
 
 Not shared on purpose: the real session bus (apps started with `--tray` get the filtered one
-described above), `$SSH_AUTH_SOCK`, the X11 socket, the Docker socket, and your keyring.
+described above, next to their private bus), `$SSH_AUTH_SOCK`, the X11 socket, the Docker socket, and your keyring.
 
 ### Stop a program
 
@@ -144,58 +151,108 @@ on the host, not inside a sandbox:
 
 Use `chatgpt` or `vscode` in place of `claude` for the other programs. The command kills the
 sandbox and everything in it with `SIGKILL`, so unsaved work in the program is lost. It does
-nothing if the sandbox is not running. The Claude and ChatGPT launchers also get a "Quit
-sandbox" entry in their right-click menu, which runs the same command (section 5).
+nothing if the sandbox is not running. Extra arguments are run on the host after the stop, so
+`~/bin/sandbox-stop claude claude-desktop` also opens the normal, unsandboxed app. The Claude and
+ChatGPT launchers get a "Quit sandbox" entry in their right-click menu, which runs exactly that
+(section 5): the sandbox stops and the unsandboxed app opens, with no isolation. The green tray
+icon of a sandboxed app has the same "Quit sandbox" entry at the end of its menu. It sends `USR1`
+to `start-app`, which kills every other process in the sandbox and exits with status 199; the
+wrapper then starts the same command on the host, without any link it was started with.
 
-### Run one command on the host
+Claude's own "Launch at login" setting, switched on outside the sandbox, writes
+`~/.config/autostart/claude-desktop.desktop` with the bare program, so Claude starts unsandboxed
+at login. `install-launchers.sh claude` changes that file, if it is there, to start the sandbox.
 
-Sometimes a program in the sandbox needs one thing the sandbox cannot do, such as `git push` or
-a tool that exists only on the host. `--host-run` gives it a way out that needs you at the
-keyboard. It is off by default. Start the sandbox with the flag:
+### Run commands on the host
+
+Sometimes a program in the sandbox needs one thing the sandbox cannot do, such as `kubectl`
+through Teleport, `docker` or `git push`. Every sandbox therefore gets the `host-run` command.
+Some read-only commands run at once. Everything else needs you at the keyboard.
+
+To take `host-run` away, start the sandbox with `--no-host-run`
+(`scripts/run-app.sh --no-host-run vscode`), or use "Restart without host-run" in the right-click
+menu of the Claude or ChatGPT icon. A running sandbox keeps the setting it started with, so
+clicking the icon again does not bring `host-run` back: quit the app first. The host needs
+`zenity` (`sudo apt install zenity`) and a `sudo` that asks for a password.
+
+Inside the sandbox:
 
 ```bash
-scripts/run-app.sh --host-run vscode ~/github/agents-setup-py
-scripts/install-launchers.sh claude --host-run
+host-run 'kubectl --context=teleport.example.com-staging -n web get pods'
 ```
 
-`install-launchers.sh` writes the launchers again on every run, so pass the flag every time. A
-sandbox that is already running keeps the setting it started with: close it and start it again.
-The host needs `zenity` (`sudo apt install zenity`) and a `sudo` that asks for a password.
-
-Inside the sandbox, the program (or you, in its terminal) runs:
+Several commands can be approved at once:
 
 ```bash
-host-run 'git push'
+host-run --batch <<'EOF'
+kubectl --context=teleport.example.com-staging -n web scale deployment/api --replicas=0
+kubectl --context=teleport.example.com-staging -n web apply -f migration.yaml
+EOF
 ```
 
-`host-run` takes one command line and runs it in the current folder, which must be under
-`~/github` or `~/_proj`. In order:
+A request takes 1 to 10 commands of up to 500 printable ASCII characters each, and runs in the
+current folder, which must be under `~/github` or `~/_proj`. Commands run in order and stop at the
+first failure. A request has five minutes of run time and 64 KiB of output. `host-run` exits with
+the status of the first failed command; 77 means the host refused, 124 means time ran out.
 
-1. `host-run` writes the request into a pipe. A loop in the wrapper, outside the sandbox, hands it
-   to `~/bin/sandbox-host-run`.
-2. `sandbox-host-run` checks the request: one line of 1 to 500 printable ASCII characters, and a
-   working folder that exists on the host under `~/github` or `~/_proj`. Anything else is refused.
-   The checks run on the host, so the program cannot skip them.
-3. A dialog on your desktop shows the command and the folder and asks for your sudo password. A
-   wrong password, a closed dialog, or no answer within two minutes refuses the request.
-4. The command runs as you (not as root) with a limit of five minutes. `host-run` prints the first
-   64 KiB of its output and exits with its status. Status 77 means the host refused.
+#### What runs without asking
+
+`kubectl` and `tsh` commands run without a shell, so `;`, `|` and `>` are plain text. Pipe the
+output of `host-run` inside the sandbox instead. Every `kubectl` command except
+`kubectl config current-context` must have exactly one `--context`.
+
+| Class | Commands |
+|---|---|
+| Automatic | `get`, `describe`, `logs`, `top` of pods, deployments, replicasets, statefulsets, daemonsets, jobs, cronjobs, services, endpoints, ingresses, events, autoscalers and nodes, with `-n` or `-A`, on a context listed for this app. Also `tsh status`, `tsh kube ls`, `kubectl config current-context`. |
+| Ask | Every other command, including `get secret`, `get configmap`, `exec`, `apply`, `delete`, `tsh kube login`, and all of `docker`, `bash` and `git`, which run through `bash -c`. |
+| Refused | `proxy`, `port-forward`, `attach`, `edit`; flags that change the server or identity (`--server`, `--token`, `--kubeconfig`, `--as` and the like); `-i`, `-t`, `--watch`, `logs -f`; `-k`; unknown short flags such as `-v`; `tsh login` and `tsh logout`. |
+
+Only the flags `-n`, `-A`, `-o wide|yaml|json|name`, `-l`, `--field-selector`, `--tail`,
+`--since`, `-c`, `--previous`, `--all-containers` and `--timestamps` keep a read automatic.
+
+#### Policy file
+
+`~/.sandbox/<name>/host-run-policy.toml` on the host, which the sandbox cannot see. Without it
+nothing runs automatically. `<name>` is `claude`, `chatgpt` or `vscode`.
+
+```toml
+auto_read_contexts = ["teleport.example.com-staging"]
+production_contexts = ["teleport.example.com-prod"]
+```
+
+Take the names from `kubectl config get-contexts`. A context in both lists counts as production:
+reads ask, and the dialog starts with `PRODUCTION`. An unknown key or bad syntax turns automatic
+runs off, and the dialog and the log say why. Run `tsh login` and `tsh kube login` yourself.
+
+#### Approval
+
+A dialog shows the commands, the folder, and the cluster and namespace of each `kubectl` command,
+and asks for your sudo password. For `kubectl ... -f <file>` a scrollable window opens first. It
+shows the file, and for `apply` also the `kubectl diff`, which does not reflect other flags such
+as `--prune`. A request too long for the password dialog is shown there as well. The host runs the copy that you saw, so a
+later change of the file has no effect. A file outside `~/github` and `~/_proj`, over 64 KiB, not
+UTF-8 or with hidden control characters is refused. A diff is computed before any command of a
+batch runs, so it ignores their effect. Closing a window, a wrong password or two minutes without
+an answer runs nothing.
 
 sudo only proves that you are at the machine, because the command itself does not run through
-sudo. With `NOPASSWD` in sudoers the password would confirm nothing, so every request is refused.
+sudo. With `NOPASSWD` in sudoers the password would confirm nothing, so every request that needs
+approval is refused. A program or `KUBECONFIG` found in a folder the sandbox can write never runs
+without asking, and `sudo`, `zenity` and everything that runs before your approval are never taken
+from such a folder.
 
-Every decision is appended to `~/.sandbox/<name>/host-run.log`, outside the fake home. Requests
-are handled one at a time, and a refusal delays the next request by three seconds.
+Every decision, automatic runs included, is appended to `~/.sandbox/<name>/host-run.log`, outside
+the fake home. Requests are handled one at a time, and a refusal delays the next by three seconds.
 
-To try it, run this inside a sandbox that started with `--host-run`:
+#### Instructions for the agent
 
-```bash
-host-run 'id -un; echo "$HOME"'
-```
+Add these to the `CLAUDE.md` or `AGENTS.md` inside the sandbox. Safety does not depend on them.
 
-A dialog opens. A wrong password prints `host-run: refused, wrong sudo password` and exits with
-77. The right one prints your user name and your real home folder, which shows that the command
-ran outside the sandbox.
+- Use `host-run` for `kubectl` and `tsh`.
+- Always give `--context` and `-n`.
+- Send related changes as one `host-run --batch`.
+- Give the tool call a timeout of 10 minutes: approval can take a while.
+- After a refusal, do not retry or work around it.
 
 ## 4. Run each program by hand first
 
@@ -241,10 +298,19 @@ scripts/install-launchers.sh claude
 scripts/install-launchers.sh chatgpt
 ```
 
-The script prints every `Exec=` line and fails if one does not start with
+Claude and ChatGPT always run outside the VPN. Every `Exec=` line of their launchers starts with
+`/usr/local/bin/novpn`, so first run `sudo ./setup-vpn/killswitch install-bypass` (see
+[the VPN README](../setup-vpn/README.md)). `scripts/run-app.sh` does the same.
+
+The script prints every `Exec=` line and fails if one does not call
 `/home/<you>/bin/sandbox-app` or `/home/<you>/bin/sandbox-stop`. Both launchers pass `--tray`
-to the wrapper (section 3). The `claude://` sign-in link uses the same launcher. It reaches the running sandbox through the relay. Each launcher also gets
-a "Quit sandbox" entry in its right-click menu (see "Stop a program" in section 3).
+to the wrapper (section 3). The Claude launcher also passes `--host-links`, so the `claude://`
+sign-in link goes to the normal, unsandboxed Claude when that one runs, or when no sandbox runs.
+It reaches the sandbox through the relay only while the sandbox runs and the unsandboxed Claude
+does not. To sign in inside the sandbox, quit the unsandboxed Claude first. The right-click
+actions of the launcher (New Chat and so on) always stay in the sandbox. Each launcher also gets
+a "Quit sandbox" entry in its right-click menu (see "Stop a program" in section 3), and a
+"Restart without host-run" entry that starts the sandbox again with `--no-host-run`.
 
 Close old copies started before you installed the wrapper, because they have no relay
 listener. A pinned panel icon refers to the launcher by name and needs no change.
@@ -381,9 +447,20 @@ is refreshed on every run.
 
 ## 8. Keyring warnings
 
-All three programs warn that no system keyring is available. The sandbox hides your
-keyring on purpose, so each program keeps its encryption key in its fake home. Sign-in
-still works.
+The sandbox hides your keyring on purpose, so the wrapper gives each sandbox a keyring of its
+own: `gnome-keyring-daemon` on the private session bus, with its file in
+`.local/share/keyrings` in the fake home. The password that unlocks it is random, kept in
+`~/.sandbox/<name>/.secret-file-password` (outside the fake home, created once) and mounted
+read-only at `/sandbox-keyring-password`. The program can read its own secrets; this protects
+nothing from the program itself.
+
+The Claude app keeps its sign-in only when such a keyring answers (otherwise its log says
+`isEncryptionAvailable=false ... session will not persist` and it asks you to sign in again).
+The Claude and ChatGPT launchers start the program with `--password-store=gnome-libsecret` so
+that it uses it. `SECRET_BACKEND=file` of libsecret is not enough: Chromium searches for its key
+through the Secret Service on the bus. To check it after a start, look for
+`isEncryptionAvailable` in the newest lines of `~/.config/Claude/logs/main.log` in the fake home:
+there must be no new warning. Sign in once more after the first start with this change.
 
 For VS Code you can answer the prompt "Use weaker encryption", or set it before the first
 start:
@@ -396,7 +473,8 @@ The script never overwrites an existing `argv.json`. If the file has no `passwor
 entry, it stops and tells you to add the line by hand.
 
 The sandbox has no keyring access on purpose: the filter of the tray bus does not allow
-`org.freedesktop.secrets`. Giving it access would remove the warnings, but it would give the program your whole keyring. Do not do that.
+`org.freedesktop.secrets` of your session. Allowing it would give the program your whole keyring.
+Do not do that.
 
 ## 9. Verify
 
@@ -433,9 +511,10 @@ busctl --user list | grep StatusNotifierItem
 ```
 
 You should see `org.freedesktop.StatusNotifierItem-101-1` for Claude and
-`org.freedesktop.StatusNotifierItem-89-1` for ChatGPT. The number in the middle is the process id
-the wrapper gave the app (`cksum` of the sandbox name modulo 200, plus 4). If the tray icon shows
-but a name is missing or has another number, the app did not use the name the filter allows.
+`org.freedesktop.StatusNotifierItem-89-1` for ChatGPT. The number in the middle comes from the
+sandbox name (`cksum` of the name modulo 200, plus 4). If the tray icon shows
+but a name is missing or has another number, the tray bridge did not use the name the filter
+allows.
 
 The script also checks the tools in the VS Code sandbox: it runs a command inside it through
 the relay. The relay does not return output to your terminal, so the command writes it to a
@@ -466,7 +545,7 @@ file in the fake home, which the script reads on the host.
   the icon and menu the app sends. A bug in `xdg-dbus-proxy` or in the tray host could widen this
   access. To go without it, start the app without `--tray` and quit it with `sandbox-stop`
   (section 3).
-- **No desktop portal.** Apart from the tray, there is no session bus, so file dialogs of the
+- **No desktop portal.** Apart from the tray, your session bus is out of reach, so file dialogs of the
   portal and desktop notifications are not available. The apps fall back to their own dialogs or
   lose the feature.
 - **Tools in your real home** (`~/.nvm`, `pipx` tools, compilers) are not visible. Copy them
@@ -477,16 +556,20 @@ file in the fake home, which the script reads on the host.
 - **Read-only system.** `uv python install` and similar commands that write outside the
   fake home fail. Use the fake home or a normal terminal.
 - **Copies go stale.** Tools and data you copied do not update by themselves.
-- **`--host-run` is a hole you open on purpose.** An approved command runs as you outside the
-  sandbox, with your real home and the environment of your desktop session, which can include
-  an SSH agent. You approve the command line, not the files it runs: `host-run 'make'` runs
-  whatever the `Makefile` says, and a program in the sandbox can change that file first. Approve
-  only commands you recognise, and read the files they run.
+- **`host-run` is a way out of the sandbox, and it is on by default.** An approved command runs
+  as you, with your real home and the environment of your desktop session, which can include an
+  SSH agent. You approve what you see, not everything it runs: `host-run 'make'` runs whatever the
+  `Makefile` says, and `bash <script>`, compose files and images are not shown either. Approve only
+  commands you recognise, and read the files they run.
+- **Automatic reads leave your machine.** Pod logs, `describe` and `get -o yaml` can contain
+  secrets. They go to the program and its AI provider, and the network is open. List only
+  clusters where that is acceptable. A read-only Teleport role, if your administrators offer one,
+  also enforces this on the server.
 - **The password dialog can be imitated.** A program in the sandbox can open its own window on
   the same Wayland display and ask for your sudo password. Type it only in the dialog titled "Run
   on the host?" that follows a request you started. A password prompt that appears when you
-  started none is this attack: do not type, and look at `~/.sandbox/<name>/host-run.log`. Start
-  sandboxes without `--host-run` unless you need it.
+  started none is this attack: do not type, and look at `~/.sandbox/<name>/host-run.log`. Use
+  `--no-host-run` for a program that never needs the host.
 - **A kernel bug or a bubblewrap bug** can break out of the sandbox. For hostile code, use a
   virtual machine.
 

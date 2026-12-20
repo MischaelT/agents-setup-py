@@ -1,99 +1,763 @@
-#!/bin/bash
-# Usage: sandbox-host-run <app-name> <request-line>
-# Runs on the host. The host-run loop of sandbox-app calls it for every request that a sandboxed
-# program sends with the host-run command (see SANDBOX-BWRAP.md).
-# <request-line> comes from the sandbox, so it is untrusted: <id> TAB <working folder> TAB <command line>.
-# It checks the request, shows the command in a dialog, and runs it on the host only after you type
-# your sudo password. sudo only proves that you are there: the command runs as you, not as root.
-# Everything else is refused: a bad request, no zenity, sudo without a password (NOPASSWD), a
-# closed or timed-out dialog, a wrong password. Each decision is appended to
-# ~/.sandbox/<app-name>/host-run.log.
-# Prints the reply for the sandbox: the request id, the exit status, then the output (at most 64 KiB).
-set -uo pipefail
+#!/usr/bin/python3 -I
+"""Usage: sandbox-host-run <app-name> <request-line>
 
-app_name=$1
-request_line=$2
+Runs on the host. The host-run loop of sandbox-app calls it for every request that a sandboxed
+program sends with the host-run command (see SANDBOX-BWRAP.md). The request comes from the sandbox,
+so nothing in it is trusted.
 
-max_command_length=500
-max_output_bytes=65536
-command_timeout_seconds=300
-dialog_timeout_seconds=120
-refused_exit_status=77
+Every command is automatic (runs at once), asks (runs after you type your sudo password) or is
+refused. Each decision is appended to ~/.sandbox/<app-name>/host-run.log.
+"""
 
-audit_log="$HOME/.sandbox/$app_name/host-run.log"
+import contextlib
+import enum
+import html
+import os
+import re
+import shlex
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import tomllib
+import unicodedata
+from collections.abc import Callable
+from dataclasses import dataclass, replace
+from datetime import datetime
+from itertools import pairwise
+from pathlib import Path
 
-# matches <extended regex> <text>: byte-wise, so that non-ASCII text never matches a range
-matches() {
-  printf '%s' "$2" | LC_ALL=C grep -qE "$1"
+MAX_COMMANDS = 10
+MAX_COMMAND_LENGTH = 500
+MAX_OUTPUT_BYTES = 65536
+BATCH_TIMEOUT_SECONDS = 300
+DIALOG_TIMEOUT_SECONDS = 120
+MAX_REVIEW_ITEM_BYTES = 65536
+# a longer approval text may not fit the password dialog, which does not scroll
+MAX_DIALOG_CHARACTERS = 1200
+MAX_DIALOG_LINES = 25
+# shared by all diffs of one request
+DIFF_TIMEOUT_SECONDS = 30
+SESSION_CHECK_TIMEOUT_SECONDS = 10
+SESSION_HINT = (
+    "Teleport session missing or expired. The user must run `tsh login` on the host."
+)
+# the pause slows down a program that keeps asking
+REFUSAL_PAUSE_SECONDS = 3
+REFUSED_EXIT_STATUS = 77
+TIMEOUT_EXIT_STATUS = 124
+# folders of the home folder that the sandbox can write
+SHARED_FOLDERS = ("github", "_proj")
+# a program or kubeconfig from one of these never runs without asking
+UNTRUSTED_FOLDERS = (*SHARED_FOLDERS, ".sandbox")
+
+# kubectl verbs that only read, and the resource types they may read without asking
+AUTOMATIC_VERBS = {"get", "describe", "logs", "top"}
+NODE_TYPES = {"nodes", "node", "no"}
+POD_TYPES = {"pods", "pod", "po"}
+AUTOMATIC_TYPES = POD_TYPES | NODE_TYPES | {
+    "deployments", "deployment", "deploy", "replicasets", "replicaset", "rs",
+    "statefulsets", "statefulset", "sts", "daemonsets", "daemonset", "ds", "jobs", "job",
+    "cronjobs", "cronjob", "cj", "services", "service", "svc", "endpoints", "ep",
+    "ingresses", "ingress", "ing", "events", "event", "ev",
+    "horizontalpodautoscalers", "horizontalpodautoscaler", "hpa",
+}
+AUTOMATIC_FLAGS = {
+    "context", "namespace", "all-namespaces", "output", "selector", "field-selector", "tail",
+    "since", "container", "previous", "all-containers", "timestamps",
+}
+AUTOMATIC_OUTPUT_FORMATS = {"wide", "yaml", "json", "name"}
+
+REFUSED_VERBS = {"proxy", "port-forward", "attach", "edit"}
+# these change the server or the identity, or need a terminal that does not exist
+REFUSED_FLAGS = {
+    "raw", "kubeconfig", "server", "token", "cluster", "user", "as", "as-group", "as-uid",
+    "client-certificate", "client-key", "certificate-authority", "insecure-skip-tls-verify",
+    "username", "password", "stdin", "tty", "watch", "watch-only", "kustomize",
 }
 
-is_printable_ascii() {
-  ! printf '%s' "$1" | LC_ALL=C grep -q '[^[:print:]]'
+LONG_FLAGS_WITH_VALUE = {
+    "context", "namespace", "output", "selector", "field-selector", "tail", "since", "container",
+    "filename", "kustomize", "kubeconfig", "server", "token", "cluster", "user", "as", "as-group",
+    "as-uid", "client-certificate", "client-key", "certificate-authority", "username", "password",
+    "raw",
+}
+LONG_FLAGS_WITHOUT_VALUE = {
+    "all", "all-containers", "all-namespaces", "follow", "force", "force-conflicts", "ignore-not-found",
+    "prune", "server-side",
+    "insecure-skip-tls-verify", "no-headers", "previous", "recursive", "show-labels", "stdin",
+    "timestamps", "tty", "wait", "watch", "watch-only",
+}
+SHORT_FLAG_NAMES = {
+    "n": "namespace", "o": "output", "l": "selector", "c": "container", "s": "server",
+    "f": "filename", "p": "patch", "k": "kustomize", "A": "all-namespaces", "i": "stdin",
+    "t": "tty", "w": "watch", "R": "recursive",
 }
 
-audit() {
-  printf '%s %s %s\n' "$(date -Is)" "$app_name" "$1" >> "$audit_log"
-}
 
-# reply <exit status> <output>
-reply() {
-  printf '%s\n%s\n%s\n' "$request_id" "$1" "$2"
-}
+class Verdict(enum.Enum):
+    AUTOMATIC = "automatic"
+    ASK = "ask"
+    REFUSED = "refused"
 
-# refuse <reason>: tells the sandbox and ends. The pause slows down a program that keeps asking.
-refuse() {
-  audit "refused ($1) cwd=${working_folder@Q} cmd=${command_line@Q}"
-  reply "$refused_exit_status" "host-run: refused, $1"
-  sleep 3
-  exit 0
-}
 
-tab_count=$(printf '%s' "$request_line" | tr -cd '\t' | wc -c)
-request_id=${request_line%%$'\t'*}
-folder_and_command=${request_line#*$'\t'}
-working_folder=${folder_and_command%%$'\t'*}
-command_line=${folder_and_command#*$'\t'}
+@dataclass(frozen=True)
+class Policy:
+    auto_read_contexts: frozenset[str] = frozenset()
+    production_contexts: frozenset[str] = frozenset()
+    is_loaded: bool = False
+    problem: str | None = None
 
-if [ "$tab_count" -ne 2 ] || ! matches '^[0-9A-Za-z-]{1,40}$' "$request_id"; then
-  audit "dropped (malformed request)"
-  exit 1
-fi
-if [ -z "$command_line" ] || [ "${#command_line}" -gt "$max_command_length" ] || ! is_printable_ascii "$command_line"; then
-  refuse "the command must be 1 to $max_command_length printable ASCII characters on one line"
-fi
-if ! is_printable_ascii "$working_folder"; then
-  refuse "the working folder has characters that are not printable ASCII"
-fi
 
-resolved_folder=$(realpath -e -- "$working_folder" 2>/dev/null) || refuse "the working folder does not exist on the host"
-case "$resolved_folder/" in
-  "$HOME/github/"*|"$HOME/_proj/"*) ;;
-  *) refuse "the working folder must be under ~/github or ~/_proj" ;;
-esac
+@dataclass(frozen=True)
+class ManifestArgument:
+    """One manifest file of a command: argv[argv_index] == prefix + path."""
 
-command -v zenity > /dev/null || refuse "zenity is not installed on the host"
-# With NOPASSWD sudo does not ask for a password, so it would confirm nothing.
-if sudo -n -k -v 2> /dev/null; then
-  refuse "sudo does not ask for a password on this machine, so it cannot confirm anything"
-fi
+    argv_index: int
+    prefix: str
+    path: str
 
-dialog_text=$(printf 'Sandbox "%s" wants to run this command on the HOST\nin %s:\n\n%s\n\nIt runs as you, with your real home folder and environment. Approve only if you recognise it.' \
-  "$app_name" "$resolved_folder" "$command_line" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g')
-sudo_password=$(zenity --forms --title="Run on the host?" --text="$dialog_text" \
-  --add-password="sudo password to approve" --timeout="$dialog_timeout_seconds" 2> /dev/null) \
-  || refuse "the dialog was closed or timed out"
-if ! printf '%s\n' "$sudo_password" | sudo -S -k -p '' -v 2> /dev/null; then
-  sudo_password=""
-  refuse "wrong sudo password"
-fi
-sudo_password=""
-sudo -k
-audit "approved cwd=${resolved_folder@Q} cmd=${command_line@Q}"
 
-output_file=$(mktemp "$HOME/.sandbox/$app_name/.host-run-output.XXXXXX")
-( cd "$resolved_folder" && timeout "$command_timeout_seconds" bash -c "$command_line" < /dev/null > "$output_file" 2>&1 )
-exit_status=$?
-command_output=$(head -c "$max_output_bytes" "$output_file" | LC_ALL=C tr -d '\000')
-rm -f "$output_file"
-audit "ran, exit status $exit_status"
-reply "$exit_status" "$command_output"
+@dataclass(frozen=True)
+class Command:
+    line: str
+    verdict: Verdict
+    argv: tuple[str, ...]
+    verb: str | None = None
+    context: str | None = None
+    namespace: str | None = None
+    manifests: tuple[ManifestArgument, ...] = ()
+    refusal_reason: str | None = None
+
+
+@dataclass(frozen=True)
+class Flag:
+    name: str
+    value: str | None
+    argv_index: int
+    value_prefix: str
+
+
+class UnreadableFlags(Exception):
+    """The flags cannot be read the way kubectl would read them."""
+
+
+def load_policy(policy_path: Path) -> Policy:
+    """Reads the policy file. Anything wrong with it means that nothing runs automatically."""
+    try:
+        settings = tomllib.loads(policy_path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return Policy()
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as error:
+        return Policy(problem=f"policy file not used: {error}")
+    allowed_keys = {"auto_read_contexts", "production_contexts"}
+    for key, value in settings.items():
+        if key not in allowed_keys:
+            return Policy(problem=f"policy file not used: unknown key {key}")
+        if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+            return Policy(problem=f"policy file not used: {key} must be a list of strings")
+    return Policy(
+        auto_read_contexts=frozenset(settings.get("auto_read_contexts", [])),
+        production_contexts=frozenset(settings.get("production_contexts", [])),
+        is_loaded=True,
+    )
+
+
+def parse_flags(words: list[str], verb: str | None) -> tuple[list[Flag], list[str]]:
+    """Splits the words after the program name into flags and positionals, up to `--`."""
+    flags: list[Flag] = []
+    positionals: list[str] = []
+    boolean_letters = set("AitwR") | ({"f", "p"} if verb == "logs" else set())
+    index = 1
+    while index < len(words) and words[index] != "--":
+        word = words[index]
+        next_word = words[index + 1] if index + 1 < len(words) else None
+        if word.startswith("--"):
+            name, separator, value = word[2:].partition("=")
+            name = name.replace("_", "-")
+            if separator:
+                flags.append(Flag(name, value, index, word[: len(word) - len(value)]))
+            elif name in LONG_FLAGS_WITH_VALUE and next_word is not None:
+                flags.append(Flag(name, next_word, index + 1, ""))
+                index += 1
+            else:
+                is_unknown = name not in LONG_FLAGS_WITHOUT_VALUE | LONG_FLAGS_WITH_VALUE
+                if is_unknown and next_word is not None and next_word.startswith("-"):
+                    raise UnreadableFlags(f"write --{name}=<value>, or put --{name} last")
+                flags.append(Flag(name, None, index, ""))
+        elif word.startswith("-") and len(word) > 1:
+            for position in range(1, len(word)):
+                letter = word[position]
+                if letter not in SHORT_FLAG_NAMES:
+                    raise UnreadableFlags(f"unknown short flag -{letter}, use the long form")
+                name = SHORT_FLAG_NAMES[letter]
+                if verb == "logs":
+                    name = {"f": "follow", "p": "previous"}.get(letter, name)
+                rest = word[position + 1 :]
+                if letter in boolean_letters:
+                    flags.append(Flag(name, None, index, ""))
+                    if rest.startswith("="):
+                        break
+                    continue
+                if rest:
+                    value = rest.removeprefix("=")
+                    flags.append(Flag(name, value, index, word[: len(word) - len(value)]))
+                elif next_word is not None:
+                    flags.append(Flag(name, next_word, index + 1, ""))
+                    index += 1
+                else:
+                    flags.append(Flag(name, None, index, ""))
+                break
+        else:
+            positionals.append(word)
+        index += 1
+    return flags, positionals
+
+
+def classify(line: str, policy: Policy) -> Command:
+    """Decides what may happen to one command line, and how it is executed."""
+    try:
+        words = shlex.split(line)
+    except ValueError:
+        words = None
+    first_word = words[0] if words else (line.split() or [""])[0]
+    if first_word not in {"kubectl", "tsh"}:
+        return Command(line, Verdict.ASK, ("bash", "-c", line))
+    if words is None:
+        return refused(line, "the quoting is not closed")
+    if first_word == "tsh":
+        return classify_tsh(line, words, policy)
+    return classify_kubectl(line, words, policy)
+
+
+def refused(line: str, reason: str) -> Command:
+    return Command(line, Verdict.REFUSED, (), refusal_reason=reason)
+
+
+def classify_tsh(line: str, words: list[str], policy: Policy) -> Command:
+    for previous_word, word in pairwise(words):
+        # `tsh kube login` and its like only ask; a flag may stand before a plain `login`
+        if word in {"login", "logout"} and previous_word not in {"kube", "db", "apps", "app", "git"}:
+            return refused(line, f"run tsh {word} yourself on the host")
+    is_read = words in (["tsh", "status"], ["tsh", "kube", "ls"])
+    verdict = Verdict.AUTOMATIC if is_read and policy.is_loaded else Verdict.ASK
+    return Command(line, verdict, tuple(words))
+
+
+def classify_kubectl(line: str, words: list[str], policy: Policy) -> Command:
+    if words == ["kubectl", "config", "current-context"]:
+        verdict = Verdict.AUTOMATIC if policy.is_loaded else Verdict.ASK
+        return Command(line, verdict, tuple(words), verb="config")
+    try:
+        flags, positionals = parse_flags(words, None)
+        verb = positionals[0] if positionals else None
+        if verb == "logs":
+            flags, positionals = parse_flags(words, verb)
+    except UnreadableFlags as error:
+        return refused(line, str(error))
+
+    if verb in REFUSED_VERBS:
+        return refused(line, f"kubectl {verb} is not allowed")
+    for flag in flags:
+        if flag.name in REFUSED_FLAGS or (verb == "logs" and flag.name == "follow"):
+            return refused(line, f"the flag --{flag.name} is not allowed")
+    contexts = [flag.value for flag in flags if flag.name == "context"]
+    if len(contexts) != 1 or not contexts[0]:
+        return refused(line, "name the cluster with exactly one --context")
+    manifests = []
+    for flag in flags:
+        if flag.name != "filename":
+            continue
+        if not flag.value or flag.value == "-" or "://" in flag.value or "," in flag.value:
+            return refused(line, "-f takes one local file, and one -f per file")
+        manifests.append(ManifestArgument(flag.argv_index, flag.value_prefix, flag.value))
+    namespaces = [flag.value for flag in flags if flag.name == "namespace"]
+
+    context = contexts[0]
+    is_automatic = (
+        policy.is_loaded
+        and context in policy.auto_read_contexts
+        and context not in policy.production_contexts
+        and is_plain_read(verb, flags, positionals[1:])
+    )
+    return Command(
+        line,
+        Verdict.AUTOMATIC if is_automatic else Verdict.ASK,
+        tuple(words),
+        verb=verb,
+        context=context,
+        namespace=namespaces[-1] if namespaces else None,
+        manifests=tuple(manifests),
+    )
+
+
+def is_plain_read(verb: str | None, flags: list[Flag], targets: list[str]) -> bool:
+    """True if the command only reads resource types that hold no secrets, with harmless flags."""
+    if verb not in AUTOMATIC_VERBS or not targets:
+        return False
+    for flag in flags:
+        if flag.name not in AUTOMATIC_FLAGS:
+            return False
+        if flag.name == "output" and flag.value not in AUTOMATIC_OUTPUT_FORMATS:
+            return False
+    resource_types = read_resource_types(verb, targets)
+    if resource_types is None or not set(resource_types) <= AUTOMATIC_TYPES:
+        return False
+    if verb == "top" and not set(resource_types) <= POD_TYPES | NODE_TYPES:
+        return False
+    has_namespace = any(flag.name in {"namespace", "all-namespaces"} for flag in flags)
+    return has_namespace or set(resource_types) <= NODE_TYPES
+
+
+def read_resource_types(verb: str, targets: list[str]) -> list[str] | None:
+    """The resource types that the positional words of a read name, or None if they are unclear."""
+    if "/" in targets[0]:
+        # kubectl splits on commas, so `pods/a,secrets` would also read all secrets
+        if not all(target.count("/") == 1 and "," not in target for target in targets):
+            return None
+        return [target.split("/")[0] for target in targets]
+    if verb == "logs":
+        return ["pods"] if len(targets) == 1 else None
+    if any("/" in name or "," in name for name in targets[1:]):
+        return None
+    return targets[0].split(",")
+
+
+class Refused(Exception):
+    """The request does not run. The message is the reason the sandbox gets."""
+
+
+@dataclass(frozen=True)
+class Request:
+    request_id: str
+    working_folder: str
+    lines: list[str]
+
+
+def parse_request(request_line: str) -> Request | None:
+    """Splits <id> TAB <working folder> TAB <command> [TAB <command>...]."""
+    parts = request_line.split("\t")
+    if len(parts) < 3 or not re.fullmatch(r"[0-9A-Za-z-]{1,40}", parts[0]):
+        return None
+    return Request(parts[0], parts[1], parts[2:])
+
+
+def is_printable_ascii(text: str) -> bool:
+    return all(" " <= character <= "~" for character in text)
+
+
+def is_inside(path: str, folder_names: tuple[str, ...]) -> bool:
+    resolved_path = Path(os.path.realpath(path))
+    return any(
+        resolved_path.is_relative_to(os.path.realpath(Path.home() / folder_name))
+        for folder_name in folder_names
+    )
+
+
+def is_from_untrusted_folder(program: str) -> bool:
+    """True if the sandbox could have changed the program or the kubeconfig it would use."""
+    suspects = [path for path in os.environ.get("KUBECONFIG", "").split(os.pathsep) if path]
+    suspects.append(str(Path.home() / ".kube" / "config"))
+    found_program = shutil.which(program)
+    if found_program:
+        # the link itself and what it points to: the sandbox could repoint either
+        suspects += [found_program, os.path.dirname(os.path.abspath(found_program))]
+    return any(is_inside(path, UNTRUSTED_FOLDERS) for path in suspects)
+
+
+def trusted_search_path() -> str:
+    """PATH without relative entries and without folders the sandbox can write."""
+    return os.pathsep.join(
+        entry
+        for entry in os.environ.get("PATH", "").split(os.pathsep)
+        if os.path.isabs(entry) and not is_inside(entry, UNTRUSTED_FOLDERS)
+    )
+
+
+def find_approval_program(name: str) -> str:
+    found_program = shutil.which(name, path=trusted_search_path())
+    if not found_program:
+        raise Refused(f"{name} is not installed on the host")
+    return found_program
+
+
+def check_working_folder(working_folder: str) -> Path:
+    if not is_printable_ascii(working_folder):
+        raise Refused("the working folder has characters that are not printable ASCII")
+    try:
+        resolved_folder = os.path.realpath(working_folder, strict=True)
+    except OSError:
+        raise Refused("the working folder does not exist on the host") from None
+    if not is_inside(resolved_folder, SHARED_FOLDERS):
+        raise Refused("the working folder must be under ~/github or ~/_proj")
+    return Path(resolved_folder)
+
+
+def check_commands(lines: list[str], policy: Policy) -> list[Command]:
+    """Classifies every line. One bad line refuses the whole request."""
+    if len(lines) > MAX_COMMANDS:
+        raise Refused(f"one request takes at most {MAX_COMMANDS} commands")
+    commands = []
+    for line in lines:
+        if not line or len(line) > MAX_COMMAND_LENGTH or not is_printable_ascii(line):
+            raise Refused(
+                f"a command must be 1 to {MAX_COMMAND_LENGTH} printable ASCII characters"
+            )
+        command = classify(line, policy)
+        if command.verdict is Verdict.REFUSED:
+            raise Refused(f"{command.refusal_reason}: {line}")
+        if command.verdict is Verdict.AUTOMATIC and is_from_untrusted_folder(command.argv[0]):
+            command = replace(command, verdict=Verdict.ASK)
+        commands.append(command)
+    return commands
+
+
+def check_can_ask() -> None:
+    find_approval_program("zenity")
+    sudo = find_approval_program("sudo")
+    # with NOPASSWD sudo does not ask for a password, so it would confirm nothing
+    passwordless = subprocess.run([sudo, "-n", "-k", "-v"], capture_output=True, check=False)
+    if passwordless.returncode == 0:
+        raise Refused("sudo does not ask for a password on this machine, so it cannot confirm")
+
+
+def targets_production(commands: list[Command], policy: Policy) -> bool:
+    return any(command.context in policy.production_contexts for command in commands)
+
+
+def describe_request(
+    app_name: str, working_folder: Path, commands: list[Command], policy: Policy
+) -> str:
+    text = ""
+    if targets_production(commands, policy):
+        text += "PRODUCTION: at least one command targets a production cluster.\n\n"
+    text += f'Sandbox "{app_name}" wants to run on the HOST\nin {working_folder}:\n\n'
+    for number, command in enumerate(commands, 1):
+        text += f"{number}. {command.line}\n"
+        if command.context:
+            namespace = command.namespace or "(none given)"
+            text += f"      cluster: {command.context}   namespace: {namespace}\n"
+    text += "\nIt runs as you, with your real home folder and environment."
+    text += " Approve only if you recognise it."
+    if policy.problem:
+        text += f"\n\nNote: {policy.problem}"
+    return text
+
+
+def confirm(
+    app_name: str, working_folder: Path, commands: list[Command], policy: Policy
+) -> None:
+    """Shows the commands and returns only after the right sudo password is typed."""
+    text = describe_request(app_name, working_folder, commands, policy)
+    # zenity reads backslash escapes in --text, which could hide parts of a command
+    dialog_text = html.escape(text, quote=False).replace("\\", "\\\\")
+    sudo = find_approval_program("sudo")
+    dialog = subprocess.run(
+        [
+            find_approval_program("zenity"), "--forms", "--title=Run on the host?",
+            f"--text={dialog_text}",
+            "--add-password=sudo password to approve",
+            f"--timeout={DIALOG_TIMEOUT_SECONDS}",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if dialog.returncode != 0:
+        raise Refused("the dialog was closed or timed out")
+    password_check = subprocess.run(
+        [sudo, "-S", "-k", "-p", "", "-v"],
+        input=dialog.stdout.removesuffix("\n") + "\n",
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if password_check.returncode != 0:
+        raise Refused("wrong sudo password")
+    subprocess.run([sudo, "-k"], capture_output=True, check=False)
+
+
+def has_hidden_characters(text: str) -> bool:
+    """True if the text has control or formatting characters that could hide parts of it."""
+    return any(
+        unicodedata.category(character) in {"Cc", "Cf"} and character not in "\n\t"
+        for character in text.replace("\r\n", "\n")
+    )
+
+
+def read_manifest(manifest_path: Path) -> tuple[bytes, str]:
+    """Reads a manifest once, only if the file actually opened is in a shared folder."""
+    name = manifest_path.name
+    outside_reason = f"the file {name} must be under ~/github or ~/_proj"
+    try:
+        resolved_path = os.path.realpath(manifest_path, strict=True)
+        # checked before the open too: opening a device or a pipe can have effects of its own
+        if not is_inside(resolved_path, SHARED_FOLDERS):
+            raise Refused(outside_reason)
+        descriptor = os.open(resolved_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        raise Refused(f"cannot read the file {name}") from None
+    try:
+        # the sandbox can swap a folder for a link between the check and the open
+        if not is_inside(os.readlink(f"/proc/self/fd/{descriptor}"), SHARED_FOLDERS):
+            raise Refused(outside_reason)
+        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+            raise Refused(f"{name} is not a regular file")
+        content = os.read(descriptor, MAX_REVIEW_ITEM_BYTES + 1)
+    finally:
+        os.close(descriptor)
+    if len(content) > MAX_REVIEW_ITEM_BYTES:
+        raise Refused(f"the file {name} is too large to review")
+    try:
+        text = content.decode("utf-8")
+    except UnicodeDecodeError:
+        raise Refused(f"the file {name} is not UTF-8 text") from None
+    if has_hidden_characters(text):
+        raise Refused(f"the file {name} has hidden control characters")
+    return content, text
+
+
+def snapshot_manifests(
+    commands: list[Command], working_folder: Path, snapshot_folder: Path
+) -> tuple[list[Command], list[str]]:
+    """Copies every manifest out of the sandbox's reach and points the commands at the copies."""
+    snapshot_commands = []
+    review_sections = []
+    for command_number, command in enumerate(commands, 1):
+        argv = list(command.argv)
+        for manifest_number, manifest in enumerate(command.manifests, 1):
+            content, text = read_manifest(working_folder / manifest.path)
+            suffix = ".json" if manifest.path.endswith(".json") else ".yaml"
+            copy_path = snapshot_folder / f"manifest-{command_number}-{manifest_number}{suffix}"
+            copy_path.write_bytes(content)
+            argv[manifest.argv_index] = manifest.prefix + str(copy_path)
+            review_sections.append(f"Command {command_number}: file {manifest.path}\n\n{text}")
+        snapshot_commands.append(replace(command, argv=tuple(argv)))
+    return snapshot_commands, review_sections
+
+
+def diff_sections(commands: list[Command]) -> list[str]:
+    """What every `kubectl apply` would change, as the cluster sees it now."""
+    deadline = time.monotonic() + DIFF_TIMEOUT_SECONDS
+    sections = []
+    for command_number, command in enumerate(commands, 1):
+        if command.argv[0] != "kubectl" or command.verb != "apply" or not command.manifests:
+            continue
+        title = (
+            f"Command {command_number}: kubectl diff"
+            " (other flags of the command, such as --prune, are not reflected)"
+        )
+        if is_from_untrusted_folder("kubectl"):
+            sections.append(f"{title}\n\nnot run: kubectl or its config is in a shared folder")
+            continue
+        argv = ["kubectl", f"--context={command.context}"]
+        if command.namespace:
+            argv.append(f"--namespace={command.namespace}")
+        argv.append("diff")
+        for manifest in command.manifests:
+            copy_path = command.argv[manifest.argv_index].removeprefix(manifest.prefix)
+            argv.append(f"--filename={copy_path}")
+        exit_status, output_bytes = run_program(
+            tuple(argv),
+            Path.home(),
+            deadline - time.monotonic(),
+            trusted_search_path(),
+            MAX_REVIEW_ITEM_BYTES + 1,
+        )
+        if len(output_bytes) > MAX_REVIEW_ITEM_BYTES:
+            raise Refused("a diff is too large to review")
+        output = "".join(
+            "?" if has_hidden_characters(character) else character
+            for character in output_bytes.decode("utf-8", "replace")
+        )
+        if exit_status == 0:
+            output = "no changes"
+        elif exit_status != 1:
+            output = f"diff failed (exit {exit_status})\n{output}"
+        sections.append(f"{title}\n\n{output}")
+    return sections
+
+
+def show_review(review_sections: list[str]) -> None:
+    """Shows files and diffs in a scrollable window. Returns only if the user continues."""
+    with tempfile.NamedTemporaryFile("w", encoding="utf-8", suffix=".txt") as review_file:
+        review_file.write(f"\n\n{'=' * 72}\n\n".join(review_sections) + "\n")
+        review_file.flush()
+        window = subprocess.run(
+            [
+                find_approval_program("zenity"), "--text-info", "--title=Review before approval",
+                f"--filename={review_file.name}", "--ok-label=Continue", "--cancel-label=Cancel",
+                f"--timeout={DIALOG_TIMEOUT_SECONDS}", "--width=900", "--height=700",
+            ],
+            capture_output=True,
+            check=False,
+        )
+    if window.returncode != 0:
+        raise Refused("the review window was closed or timed out")
+
+
+def is_session_gone() -> bool:
+    if not shutil.which("tsh") or is_from_untrusted_folder("tsh"):
+        return False
+    exit_status, _ = run_program(
+        ("tsh", "status"), Path.home(), SESSION_CHECK_TIMEOUT_SECONDS, trusted_search_path()
+    )
+    return exit_status != 0
+
+
+def host_environment(search_path: str) -> dict[str, str]:
+    environment = {
+        name: value for name, value in os.environ.items() if name != "KUBECTL_EXTERNAL_DIFF"
+    }
+    return environment | {"PATH": search_path}
+
+
+def run_program(
+    argv: tuple[str, ...],
+    folder: Path,
+    timeout_seconds: float,
+    search_path: str,
+    max_output_bytes: int = MAX_OUTPUT_BYTES,
+) -> tuple[int, bytes]:
+    """Runs one program without input. Returns its exit status and the start of its output."""
+    found_program = shutil.which(argv[0], path=search_path)
+    if not found_program:
+        return 127, f"{argv[0]}: not found on the host".encode()
+    with tempfile.TemporaryFile() as output_file:
+        process = subprocess.Popen(
+            argv,
+            executable=os.path.abspath(found_program),
+            cwd=folder,
+            env=host_environment(search_path),
+            stdin=subprocess.DEVNULL,
+            stdout=output_file,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+        try:
+            exit_status = process.wait(timeout=max(timeout_seconds, 0))
+        except subprocess.TimeoutExpired:
+            os.killpg(process.pid, signal.SIGKILL)
+            process.wait()
+            exit_status = TIMEOUT_EXIT_STATUS
+        if exit_status < 0:
+            exit_status = 128 - exit_status
+        output_file.seek(0)
+        return exit_status, output_file.read(max_output_bytes).replace(b"\0", b"")
+
+
+def run_commands(
+    commands: list[Command], working_folder: Path, record_outcome: Callable[[Command, str], None]
+) -> tuple[int, str]:
+    """Runs the commands in order and stops at the first failure."""
+    deadline = time.monotonic() + BATCH_TIMEOUT_SECONDS
+    exit_status = 0
+    remaining_output_bytes = MAX_OUTPUT_BYTES
+    report = ""
+    for number, command in enumerate(commands, 1):
+        header = f"[{number}/{len(commands)}] {command.line}"
+        if exit_status:
+            report += f"{header} (skipped)\n"
+            record_outcome(command, "skipped")
+            continue
+        # an automatic command must not start in a folder the sandbox can write
+        is_automatic = command.verdict is Verdict.AUTOMATIC
+        exit_status, output_bytes = run_program(
+            command.argv,
+            Path.home() if is_automatic else working_folder,
+            deadline - time.monotonic(),
+            # nothing the sandbox wrote may run unless you approved the command
+            trusted_search_path() if is_automatic else os.environ.get("PATH", os.defpath),
+        )
+        record_outcome(command, f"exit {exit_status}")
+        output_bytes = output_bytes[:remaining_output_bytes]
+        remaining_output_bytes -= len(output_bytes)
+        output = output_bytes.decode("utf-8", "surrogateescape").rstrip("\n")
+        if exit_status and command.argv[0] == "kubectl" and is_session_gone():
+            output = f"{output}\n{SESSION_HINT}".lstrip("\n")
+        if len(commands) == 1:
+            return exit_status, output
+        report += f"{header} (exit {exit_status})\n" + (f"{output}\n" if output else "")
+    return exit_status, report.rstrip("\n")
+
+
+def get_log_path(app_name: str) -> Path:
+    return Path.home() / ".sandbox" / app_name / "host-run.log"
+
+
+def audit(app_name: str, entry: str) -> None:
+    with get_log_path(app_name).open("a", encoding="utf-8") as log_file:
+        log_file.write(f"{datetime.now().astimezone().isoformat('T', 'seconds')} {app_name} {entry}\n")
+
+
+def run_request(app_name: str, request_line: str) -> str | None:
+    """Handles one request from the sandbox. Returns the reply, or None for a malformed one."""
+    request = parse_request(request_line)
+    if request is None:
+        audit(app_name, "dropped (malformed request)")
+        return None
+
+    def record(verdict: str, line: str, outcome: str) -> None:
+        audit(app_name, f"{verdict} cwd={request.working_folder!r} cmd={line!r} {outcome}")
+
+    try:
+        # nothing may run that cannot be logged
+        get_log_path(app_name).open("a").close()
+        policy = load_policy(Path.home() / ".sandbox" / app_name / "host-run-policy.toml")
+        if policy.problem:
+            audit(app_name, policy.problem)
+        working_folder = check_working_folder(request.working_folder)
+        commands = check_commands(request.lines, policy)
+        app_folder = Path.home() / ".sandbox" / app_name
+        with tempfile.TemporaryDirectory(prefix=".manifests-", dir=app_folder) as snapshot_folder:
+            if any(command.verdict is Verdict.ASK for command in commands):
+                check_can_ask()
+                commands, review_sections = snapshot_manifests(
+                    commands, working_folder, Path(snapshot_folder)
+                )
+                review_sections += diff_sections(commands)
+                description = describe_request(app_name, working_folder, commands, policy)
+                is_too_long = (
+                    len(description) > MAX_DIALOG_CHARACTERS
+                    or description.count("\n") > MAX_DIALOG_LINES
+                )
+                if is_too_long:
+                    review_sections.insert(0, description)
+                if review_sections:
+                    if targets_production(commands, policy):
+                        review_sections.insert(0, "PRODUCTION")
+                    show_review(review_sections)
+                confirm(app_name, working_folder, commands, policy)
+            exit_status, output = run_commands(
+                commands,
+                working_folder,
+                lambda command, outcome: record(command.verdict.value, command.line, outcome),
+            )
+    except Exception as error:  # noqa: BLE001
+        # without a reply the sandbox would wait until its own time limit
+        reason = str(error) if isinstance(error, Refused) else f"internal error: {error!r}"
+        # the reply must go out even if the log cannot be written, or the sandbox waits
+        with contextlib.suppress(OSError):
+            for line in request.lines[:MAX_COMMANDS]:
+                record("refused", line, f"({reason})")
+        time.sleep(REFUSAL_PAUSE_SECONDS)
+        exit_status, output = REFUSED_EXIT_STATUS, f"host-run: refused, {reason}"
+    return f"{request.request_id}\n{exit_status}\n{output}\n"
+
+
+def main(arguments: list[str]) -> int:
+    if len(arguments) != 2:
+        print("Usage: sandbox-host-run <app-name> <request-line>", file=sys.stderr)
+        return 2
+    reply = run_request(arguments[0], arguments[1])
+    if reply is None:
+        return 1
+    sys.stdout.buffer.write(reply.encode("utf-8", "surrogateescape"))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
