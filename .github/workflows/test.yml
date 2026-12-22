@@ -21,6 +21,6 @@ jobs:
           HOME: ${{ runner.temp }}/home
           USERPROFILE: ${{ runner.temp }}/home
       - name: copy fallback (no symlinks), tests again
-        run: python -m pytest -q tests/test_sync.py -k copy
+        run: python -m pytest -q tests/agents-setup/test_sync.py -k copy
         env:
           AGENTS_FORCE_COPY: "1"

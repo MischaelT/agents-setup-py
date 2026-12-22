@@ -1,0 +1,292 @@
+#!/usr/bin/python3
+"""Usage: sandbox-tray-bridge <sandbox-bus-address> <host-bus-address> <host-name-prefix>
+
+Runs inside the sandbox. The app lives on a private session bus, next to its own keyring, but the
+tray host of the desktop is on the host bus. This program is the tray host the app sees. For every
+tray item the app registers, it owns <host-name-prefix>-<1..5> on the host bus, registers that name
+with the real tray host, passes the host's calls on to the app and the app's signals back.
+sandbox-app starts it; the host bus it gets is the filtered one of xdg-dbus-proxy.
+
+On the way to the host it changes two things, so a sandboxed app is told apart from an
+unsandboxed copy: the tray icon turns green, and the tray menu gets a "Quit sandbox" entry. That
+entry sends USR1 to start-app, its parent, which stops the sandbox; sandbox-app then asks you on
+the host whether to start the app outside the sandbox.
+"""
+
+import os
+import signal
+import sys
+
+from gi.repository import Gio, GLib
+
+WATCHER_NAME = "org.kde.StatusNotifierWatcher"
+WATCHER_PATH = "/StatusNotifierWatcher"
+WATCHER_XML = """<node><interface name="org.kde.StatusNotifierWatcher">
+<method name="RegisterStatusNotifierItem"><arg type="s" direction="in"/></method>
+<method name="RegisterStatusNotifierHost"><arg type="s" direction="in"/></method>
+<property name="RegisteredStatusNotifierItems" type="as" access="read"/>
+<property name="IsStatusNotifierHostRegistered" type="b" access="read"/>
+<property name="ProtocolVersion" type="i" access="read"/>
+<signal name="StatusNotifierHostRegistered"/>
+</interface></node>"""
+ITEMS_PER_SANDBOX = 5  # the proxy filter of sandbox-app allows exactly the names -1 to -5
+CALL_TIMEOUT_MS = 10_000
+ITEM_INTERFACE = "org.kde.StatusNotifierItem"
+MENU_INTERFACE = "com.canonical.dbusmenu"
+PROPERTIES_INTERFACE = "org.freedesktop.DBus.Properties"
+ROOT_MENU_ITEM_ID = 0
+# far above the small numbers the app gives its own menu entries
+QUIT_SANDBOX_SEPARATOR_ID = 2_000_000_000
+QUIT_SANDBOX_ITEM_ID = 2_000_000_001
+SANDBOX_ICON_RGB = (0x2E, 0xCC, 0x40)  # green
+
+
+def green_icon(pixmaps: GLib.Variant) -> GLib.Variant:
+    """Paints every pixel of the a(iiay) ARGB32 icon green and keeps its transparency."""
+    green_pixmaps = []
+    for width, height, argb_bytes in pixmaps.unpack():
+        pixels = bytearray(argb_bytes)
+        pixel_count = len(pixels) // 4
+        for channel_offset, channel_value in enumerate(SANDBOX_ICON_RGB, start=1):
+            pixels[channel_offset::4] = bytes((channel_value,)) * pixel_count
+        green_pixmaps.append((width, height, bytes(pixels)))
+    return GLib.Variant("a(iiay)", green_pixmaps)
+
+
+def with_green_icon(properties: GLib.Variant) -> GLib.Variant:
+    """The a{sv} of a GetAll reply, with IconPixmap painted green."""
+    changed_properties = {}
+    for index in range(properties.n_children()):
+        entry = properties.get_child_value(index)
+        name = entry.get_child_value(0).get_string()
+        value = entry.get_child_value(1).get_variant()
+        changed_properties[name] = green_icon(value) if name == "IconPixmap" else value
+    return GLib.Variant("a{sv}", changed_properties)
+
+
+def menu_entry(entry_id: int, properties: dict[str, GLib.Variant]) -> GLib.Variant:
+    return GLib.Variant.new_variant(GLib.Variant("(ia{sv}av)", (entry_id, properties, [])))
+
+
+def with_quit_sandbox_entry(layout_reply: GLib.Variant) -> GLib.Variant:
+    """The (u(ia{sv}av)) of a GetLayout reply for the root menu, with a separator and
+    "Quit sandbox" added at its end."""
+    revision = layout_reply.get_child_value(0)
+    root = layout_reply.get_child_value(1)
+    app_entries = root.get_child_value(2)
+    entries = [app_entries.get_child_value(index) for index in range(app_entries.n_children())]
+    entries.append(menu_entry(QUIT_SANDBOX_SEPARATOR_ID, {"type": GLib.Variant("s", "separator")}))
+    entries.append(menu_entry(QUIT_SANDBOX_ITEM_ID, {"label": GLib.Variant("s", "Quit sandbox")}))
+    changed_root = GLib.Variant.new_tuple(
+        root.get_child_value(0),
+        root.get_child_value(1),
+        GLib.Variant.new_array(GLib.VariantType("v"), entries),
+    )
+    return GLib.Variant.new_tuple(revision, changed_root)
+
+
+def changed_reply_body(host_call: Gio.DBusMessage, reply_body: GLib.Variant) -> GLib.Variant:
+    """The app's reply body as the host gets it: green icon, "Quit sandbox" in the menu."""
+    interface, member = host_call.get_interface(), host_call.get_member()
+    call_args = host_call.get_body().unpack() if host_call.get_body() is not None else ()
+    if interface == MENU_INTERFACE and member == "GetLayout" and call_args[0] == ROOT_MENU_ITEM_ID:
+        return with_quit_sandbox_entry(reply_body)
+    if interface == PROPERTIES_INTERFACE and call_args[:1] == (ITEM_INTERFACE,):
+        if member == "Get" and call_args[1] == "IconPixmap":
+            return GLib.Variant.new_tuple(
+                GLib.Variant.new_variant(green_icon(reply_body.get_child_value(0).get_variant()))
+            )
+        if member == "GetAll":
+            return GLib.Variant.new_tuple(with_green_icon(reply_body.get_child_value(0)))
+    return reply_body
+
+
+def is_quit_sandbox_click(host_call: Gio.DBusMessage) -> bool:
+    if host_call.get_interface() != MENU_INTERFACE or host_call.get_member() != "Event":
+        return False
+    entry_id, event_id, _data, _timestamp = host_call.get_body().unpack()
+    return entry_id == QUIT_SANDBOX_ITEM_ID and event_id == "clicked"
+
+
+def connect(bus_address: str) -> Gio.DBusConnection:
+    return Gio.DBusConnection.new_for_address_sync(
+        bus_address,
+        Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT
+        | Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION,
+        None,
+        None,
+    )
+
+
+def call_bus_daemon(bus: Gio.DBusConnection, method: str, parameters: GLib.Variant) -> GLib.Variant:
+    return bus.call_sync(
+        "org.freedesktop.DBus",
+        "/org/freedesktop/DBus",
+        "org.freedesktop.DBus",
+        method,
+        parameters,
+        None,
+        Gio.DBusCallFlags.NONE,
+        CALL_TIMEOUT_MS,
+        None,
+    )
+
+
+class MirroredItem:
+    """One tray item of the app, shown on the host bus under a name the proxy filter allows."""
+
+    def __init__(
+        self, sandbox_bus: Gio.DBusConnection, host_address: str, item_name: str, host_name: str
+    ) -> None:
+        self.sandbox_bus = sandbox_bus
+        self.item_name = item_name
+        self.host_name = host_name
+        # one host connection per item: every item uses the same object paths
+        self.host_bus = connect(host_address)
+        self.host_bus.add_filter(self.take_host_call)
+        call_bus_daemon(self.host_bus, "RequestName", GLib.Variant("(su)", (host_name, 0)))
+        item_owner = call_bus_daemon(
+            sandbox_bus, "GetNameOwner", GLib.Variant("(s)", (item_name,))
+        ).unpack()[0]
+        self.signal_subscription = sandbox_bus.signal_subscribe(
+            item_owner, None, None, None, None, Gio.DBusSignalFlags.NONE, self.forward_signal
+        )
+        # registers now, and again whenever the desktop's tray host restarts
+        self.watcher_watch = Gio.bus_watch_name_on_connection(
+            self.host_bus, WATCHER_NAME, Gio.BusNameWatcherFlags.NONE, self.register, None
+        )
+
+    def register(self, *_) -> None:
+        self.host_bus.call(
+            WATCHER_NAME,
+            WATCHER_PATH,
+            WATCHER_NAME,
+            "RegisterStatusNotifierItem",
+            GLib.Variant("(s)", (self.host_name,)),
+            None,
+            Gio.DBusCallFlags.NONE,
+            CALL_TIMEOUT_MS,
+            None,
+            None,
+        )
+
+    def take_host_call(self, connection, message, incoming, *_):
+        """Runs in the D-Bus worker thread: hands method calls from the host to the main loop."""
+        if incoming and message.get_message_type() == Gio.DBusMessageType.METHOD_CALL:
+            GLib.idle_add(self.forward_call, message)
+            return None
+        return message
+
+    def forward_call(self, host_call: Gio.DBusMessage) -> bool:
+        if is_quit_sandbox_click(host_call):
+            host_reply = Gio.DBusMessage.new_method_reply(host_call)
+            self.host_bus.send_message(host_reply, Gio.DBusSendMessageFlags.NONE)
+            os.kill(os.getppid(), signal.SIGUSR1)
+            return GLib.SOURCE_REMOVE
+        sandbox_call = Gio.DBusMessage.new_method_call(
+            self.item_name,
+            host_call.get_path(),
+            host_call.get_interface(),
+            host_call.get_member(),
+        )
+        if host_call.get_body() is not None:
+            sandbox_call.set_body(host_call.get_body())
+        self.sandbox_bus.send_message_with_reply(
+            sandbox_call,
+            Gio.DBusSendMessageFlags.NONE,
+            CALL_TIMEOUT_MS,
+            None,
+            self.send_reply_to_host,
+            host_call,
+        )
+        return GLib.SOURCE_REMOVE
+
+    def send_reply_to_host(self, sandbox_bus, result, host_call: Gio.DBusMessage) -> None:
+        sandbox_reply = sandbox_bus.send_message_with_reply_finish(result)
+        if self.host_bus.is_closed():
+            return
+        if sandbox_reply.get_message_type() == Gio.DBusMessageType.ERROR:
+            host_reply = Gio.DBusMessage.new_method_error_literal(
+                host_call, sandbox_reply.get_error_name(), sandbox_reply.get_arg0() or ""
+            )
+        else:
+            host_reply = Gio.DBusMessage.new_method_reply(host_call)
+            if sandbox_reply.get_body() is not None:
+                host_reply.set_body(changed_reply_body(host_call, sandbox_reply.get_body()))
+        self.host_bus.send_message(host_reply, Gio.DBusSendMessageFlags.NONE)
+
+    def forward_signal(self, connection, sender, path, interface, signal, parameters) -> None:
+        self.host_bus.emit_signal(None, path, interface, signal, parameters)
+
+    def close(self) -> None:
+        self.sandbox_bus.signal_unsubscribe(self.signal_subscription)
+        Gio.bus_unwatch_name(self.watcher_watch)
+        self.host_bus.close_sync(None)  # releases host_name
+
+
+class TrayBridge:
+    """The tray host on the sandbox bus: mirrors each registered item to the host bus."""
+
+    def __init__(self, sandbox_address: str, host_address: str, host_name_prefix: str) -> None:
+        self.host_address = host_address
+        self.host_name_prefix = host_name_prefix
+        self.items_by_name: dict[str, MirroredItem] = {}
+        self.sandbox_bus = connect(sandbox_address)
+        self.sandbox_bus.register_object(
+            WATCHER_PATH,
+            Gio.DBusNodeInfo.new_for_xml(WATCHER_XML).interfaces[0],
+            self.on_watcher_call,
+            self.on_watcher_property,
+            None,
+        )
+        Gio.bus_own_name_on_connection(
+            self.sandbox_bus, WATCHER_NAME, Gio.BusNameOwnerFlags.NONE, None, None
+        )
+
+    def on_watcher_call(
+        self, connection, sender, path, interface, method, parameters, invocation
+    ) -> None:
+        if method == "RegisterStatusNotifierItem":
+            self.add_item(parameters.unpack()[0])
+        invocation.return_value(None)
+
+    def on_watcher_property(self, connection, sender, path, interface, name) -> GLib.Variant:
+        if name == "RegisteredStatusNotifierItems":
+            return GLib.Variant("as", list(self.items_by_name))
+        if name == "IsStatusNotifierHostRegistered":
+            return GLib.Variant("b", True)
+        return GLib.Variant("i", 0)
+
+    def add_item(self, item_name: str) -> None:
+        if item_name in self.items_by_name:
+            return
+        used_host_names = {item.host_name for item in self.items_by_name.values()}
+        free_host_names = [
+            host_name
+            for number in range(1, ITEMS_PER_SANDBOX + 1)
+            if (host_name := f"{self.host_name_prefix}-{number}") not in used_host_names
+        ]
+        if not free_host_names or not Gio.dbus_is_name(item_name):
+            print(f"sandbox-tray-bridge: cannot show tray item {item_name!r}", file=sys.stderr)
+            return
+        self.items_by_name[item_name] = MirroredItem(
+            self.sandbox_bus, self.host_address, item_name, free_host_names[0]
+        )
+        Gio.bus_watch_name_on_connection(
+            self.sandbox_bus, item_name, Gio.BusNameWatcherFlags.NONE, None, self.remove_item
+        )
+
+    def remove_item(self, connection, item_name: str) -> None:
+        if item := self.items_by_name.pop(item_name, None):
+            item.close()
+
+
+def main() -> None:
+    if len(sys.argv) != 4:
+        sys.exit(__doc__)
+    bridge = TrayBridge(*sys.argv[1:])  # noqa: F841  kept alive for the main loop
+    GLib.MainLoop().run()
+
+
+if __name__ == "__main__":
+    main()

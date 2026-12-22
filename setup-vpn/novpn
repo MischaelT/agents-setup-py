@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+# Run an app outside the VPN tunnel.
+#
+# Usage: novpn COMMAND [ARGS...]
+#
+# The app runs in the group novpn, which the killswitch script routes outside
+# the tunnel. Set up the group first: sudo killswitch install-bypass
+#
+# An app that is already running keeps its old routing: quit it fully first.
+set -euo pipefail
+
+bypass_group="novpn"
+
+# sg hands the command to /bin/sh, so quote it the POSIX way: bash's %q writes
+# $'...' for newlines, which sh passes on literally.
+quote_for_sh() {
+  local argument escaped_quote="'\\''"
+  for argument in "$@"; do
+    printf "'%s' " "${argument//\'/$escaped_quote}"
+  done
+}
+
+run_outside_vpn() {
+  if ! getent group "$bypass_group" >/dev/null; then
+    echo "Group $bypass_group is missing. Run: sudo killswitch install-bypass" >&2
+    exit 1
+  fi
+  exec sg "$bypass_group" -c "exec $(quote_for_sh "$@")"
+}
+
+case "${1:-}" in
+  ""|-h|--help)
+    echo "Usage: $0 COMMAND [ARGS...]" >&2
+    exit 1
+    ;;
+  *) run_outside_vpn "$@" ;;
+esac

@@ -1,0 +1,714 @@
+#!/usr/bin/python3 -I
+"""Usage: sandbox-net proxy <app-dir> <socket-path> [--log-only]
+
+Runs on the host. A filtering HTTP CONNECT proxy for the sandbox: a sandboxed program can reach a
+host only when <app-dir>/allowed-domains lists it. The request comes from the sandbox, so nothing
+in it is trusted. Every decision is appended to <app-dir>/network.log.
+The allowlist is read again for every request, so an edit applies at once.
+
+Also: `sandbox-net route-link <app-dir> <url>` prints where a link opens (`host <port>`, `host -` or
+`sandbox -`) from <app-dir>/link-domains, and `sandbox-net forward-callback <app-dir> <sandbox-pid>
+<port> [--seconds 300]` passes a sign-in callback on that port from the host into the sandbox.
+
+Each allowlist line is `name`, `*.name`, `name:port`, `203.0.113.7[:port]` or `[2001:db8::1][:port]`.
+The default port is 443. Blank lines and lines that start with # are ignored.
+"""
+
+import argparse
+import contextlib
+import datetime
+import fcntl
+import ipaddress
+import os
+import re
+import selectors
+import signal
+import socket
+import subprocess
+import sys
+import threading
+import time
+import urllib.parse
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+
+DEFAULT_PORT = 443
+MAX_REQUEST_HEAD_BYTES = 16 * 1024
+TIMEOUT_SECONDS = 10
+MAX_CLIENT_THREADS = 256
+MAX_LOOKUP_THREADS = 16
+CONNECT_HOST_REGEX = re.compile(r"[a-z0-9_.-]+")
+LINK_AUTHORITY_REGEX = re.compile(r"[a-z0-9_.-]+(:[0-9]{1,5})?")
+CALLBACK_HOSTNAMES = ("localhost", "127.0.0.1", "::1")
+MIN_CALLBACK_PORT = 1024
+# a TLS client speaks first and at once; a protocol where the server speaks first waits this long
+FIRST_BYTES_TIMEOUT_SECONDS = 3
+# ioctl of <linux/nsfs.h>: a descriptor of the user namespace that owns a namespace
+NS_GET_USERNS = 0xB701
+TLS_RECORD_HEADER_BYTES = 5
+MAX_TLS_RECORD_BYTES = TLS_RECORD_HEADER_BYTES + 16384
+TLS_HANDSHAKE_RECORD_TYPE = 0x16
+TLS_CLIENT_HELLO_TYPE = 0x01
+TLS_SERVER_NAME_EXTENSION = 0x0000
+TLS_HOST_NAME_TYPE = 0
+HOST_PATTERN_REGEX = re.compile(r"(\*\.)?[a-z0-9_]([a-z0-9_-]*[a-z0-9_])?(\.[a-z0-9_]([a-z0-9_-]*[a-z0-9_])?)*")
+
+
+@dataclass(frozen=True)
+class AllowedTarget:
+    host_pattern: str
+    port: int
+    is_ip_address: bool
+
+
+def parse_port(port_text: str) -> int | None:
+    """The port as a number, or None when the text is not a port from 1 to 65535."""
+    if not (port_text.isascii() and port_text.isdecimal()):
+        return None
+    port = int(port_text)
+    return port if 1 <= port <= 65535 else None
+
+
+def split_host_and_port_text(text: str) -> tuple[str, str | None] | None:
+    """Split `host`, `host:port`, `[ipv6]` or `[ipv6]:port` into host and port text."""
+    if text.startswith("["):
+        host, closing_bracket, rest = text[1:].partition("]")
+        if not closing_bracket or (rest and not rest.startswith(":")):
+            return None
+        return host, (rest[1:] if rest else None)
+    if text.count(":") > 1:
+        return None
+    host, has_port, port_text = text.partition(":")
+    return host, (port_text if has_port else None)
+
+
+def parse_allowlist_line(line: str) -> AllowedTarget | None:
+    """The allowlist entry that one line describes, or None for a blank, comment or invalid line."""
+    text = line.strip().lower()
+    if not text or text.startswith("#"):
+        return None
+    parts = split_host_and_port_text(text)
+    if parts is None:
+        return None
+    host, port_text = parts
+    port = DEFAULT_PORT if port_text is None else parse_port(port_text)
+    if port is None:
+        return None
+    host = host.rstrip(".")
+    try:
+        return AllowedTarget(str(ipaddress.ip_address(host)), port, True)
+    except ValueError:
+        pass
+    if text.startswith("[") or not HOST_PATTERN_REGEX.fullmatch(host):
+        return None
+    return AllowedTarget(host, port, False)
+
+
+def load_allowlist(path: Path) -> list[AllowedTarget]:
+    """All valid entries of the allowlist file; empty when the file is missing or unreadable."""
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return []
+    targets = (parse_allowlist_line(line) for line in text.splitlines())
+    return [target for target in targets if target is not None]
+
+
+def host_matches(host_pattern: str, host: str) -> bool:
+    """Whether a host fits a pattern: `*.name` matches any subdomain of name, but not name itself."""
+    host = host.lower().rstrip(".")
+    if host_pattern.startswith("*."):
+        return host.endswith(host_pattern[1:]) and len(host) > len(host_pattern) - 1
+    return host == host_pattern
+
+
+@dataclass(frozen=True)
+class ConnectDecision:
+    is_allowed: bool
+    reason: str
+    connect_address: str | None
+
+
+def unmapped_ip(address: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address:
+    """The address as an IP object; an IPv4 address inside IPv6 (::ffff:a.b.c.d) becomes the IPv4 address."""
+    ip = ipaddress.ip_address(address)
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        return ip.ipv4_mapped
+    return ip
+
+
+def refuse(reason: str) -> ConnectDecision:
+    return ConnectDecision(False, reason, None)
+
+
+def decide_connect_to_ip(
+    ip_text: str, port: int, allowlist: list[AllowedTarget], is_log_only: bool
+) -> ConnectDecision:
+    ip = unmapped_ip(ip_text)
+    if ip.is_loopback or ip.is_unspecified:
+        return refuse("loopback or unspecified address")
+    canonical_text = str(ip)
+    is_listed = any(
+        target.is_ip_address and target.host_pattern == canonical_text and target.port == port
+        for target in allowlist
+    )
+    if is_listed:
+        return ConnectDecision(True, "allowed", canonical_text)
+    if is_log_only and port == DEFAULT_PORT and ip.is_global:
+        return ConnectDecision(True, "allowed, not listed", canonical_text)
+    return refuse("not listed")
+
+
+def decide_connect(
+    host: str,
+    port: int,
+    allowlist: list[AllowedTarget],
+    resolve_addresses: Callable[[str], list[str]],
+    is_log_only: bool,
+) -> ConnectDecision:
+    """Whether the sandbox may connect to host:port, and the address to connect to.
+
+    A name is resolved here and every address must be public, so a listed name cannot point the
+    proxy at the host itself or at the local network. The caller connects to the returned address.
+    """
+    host = host.lower().rstrip(".")
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        pass
+    else:
+        return decide_connect_to_ip(host, port, allowlist, is_log_only)
+    is_listed = any(
+        not target.is_ip_address and target.port == port and host_matches(target.host_pattern, host)
+        for target in allowlist
+    )
+    if not is_listed and not (is_log_only and port == DEFAULT_PORT):
+        return refuse("not listed")
+    addresses = resolve_addresses(host)
+    if not addresses:
+        return refuse("does not resolve")
+    if not all(unmapped_ip(address).is_global for address in addresses):
+        return refuse("resolves to a non-public address")
+    return ConnectDecision(True, "allowed" if is_listed else "allowed, not listed", addresses[0])
+
+
+def parse_connect_request(request_head: bytes) -> tuple[str, int] | None:
+    """The host and port of a `CONNECT host:port HTTP/1.x` request, or None for anything else."""
+    try:
+        request_line = request_head.decode("ascii").split("\r\n", 1)[0]
+    except UnicodeDecodeError:
+        return None
+    parts = request_line.split(" ")
+    if len(parts) != 3 or parts[0] != "CONNECT" or not parts[2].startswith("HTTP/1."):
+        return None
+    host_and_port = split_host_and_port_text(parts[1].lower())
+    if host_and_port is None:
+        return None
+    host, port_text = host_and_port
+    port = None if port_text is None else parse_port(port_text)
+    if port is None:
+        return None
+    if parts[1].startswith("["):
+        try:
+            ipaddress.IPv6Address(host)
+        except ValueError:
+            return None
+    elif not CONNECT_HOST_REGEX.fullmatch(host):
+        return None
+    return host, port
+
+
+def write_log_line(app_dir: Path, verdict: str, host: str, port: int, reason: str) -> None:
+    """Append one decision to <app-dir>/network.log."""
+    time_text = datetime.datetime.now().astimezone().isoformat(timespec="seconds")
+    with (app_dir / "network.log").open("a", encoding="utf-8") as log_file:
+        log_file.write(f"{time_text} {verdict} {host}:{port} {reason}\n")
+
+
+def write_log_line_if_possible(app_dir: Path, verdict: str, host: str, port: int, reason: str) -> None:
+    """Like write_log_line, but a log that cannot be written never stops the caller."""
+    with contextlib.suppress(OSError):
+        write_log_line(app_dir, verdict, host, port, reason)
+
+
+lookup_slots = threading.BoundedSemaphore(MAX_LOOKUP_THREADS)
+
+
+def resolve_addresses(name: str) -> list[str]:
+    """All addresses of a name.
+
+    Empty when it does not resolve, when the lookup takes over TIMEOUT_SECONDS, or when
+    MAX_LOOKUP_THREADS lookups are already running (a hung lookup keeps its slot until it ends).
+    """
+    if not lookup_slots.acquire(blocking=False):
+        return []
+    found_addresses: list[str] = []
+
+    def look_up() -> None:
+        try:
+            address_infos = socket.getaddrinfo(name, None, type=socket.SOCK_STREAM)
+            found_addresses.extend(address_info[4][0] for address_info in address_infos)
+        except (OSError, UnicodeError):
+            pass
+        finally:
+            lookup_slots.release()
+
+    worker = threading.Thread(target=look_up, daemon=True)
+    try:
+        worker.start()
+    except (RuntimeError, OSError):
+        lookup_slots.release()
+        return []
+    worker.join(TIMEOUT_SECONDS)
+    return [] if worker.is_alive() else list(dict.fromkeys(found_addresses))
+
+
+def open_upstream_socket(address: str, port: int) -> socket.socket:
+    upstream = socket.create_connection((address, port), timeout=TIMEOUT_SECONDS)
+    upstream.settimeout(None)
+    return upstream
+
+
+def read_request_head(client: socket.socket) -> bytes | None:
+    """Everything the client sent up to the blank line; None when it is too long, cut off or not
+    complete within TIMEOUT_SECONDS in total."""
+    received = b""
+    deadline = time.monotonic() + TIMEOUT_SECONDS
+    try:
+        while b"\r\n\r\n" not in received:
+            seconds_left = deadline - time.monotonic()
+            if seconds_left <= 0:
+                return None
+            client.settimeout(seconds_left)
+            chunk = client.recv(4096)
+            if not chunk or len(received) + len(chunk) > MAX_REQUEST_HEAD_BYTES:
+                return None
+            received += chunk
+    except OSError:
+        return None
+    return received
+
+
+def read_first_bytes(client: socket.socket, early_bytes: bytes) -> bytes:
+    """What the client sends first through the tunnel: a whole TLS record when it starts one, else
+    what came within FIRST_BYTES_TIMEOUT_SECONDS (nothing, when the server speaks first)."""
+    received = early_bytes
+    deadline = time.monotonic() + FIRST_BYTES_TIMEOUT_SECONDS
+    try:
+        while not received or received[0] == TLS_HANDSHAKE_RECORD_TYPE:
+            if len(received) >= TLS_RECORD_HEADER_BYTES:
+                record_bytes = TLS_RECORD_HEADER_BYTES + int.from_bytes(received[3:5], "big")
+                if len(received) >= record_bytes or record_bytes > MAX_TLS_RECORD_BYTES:
+                    break
+            seconds_left = deadline - time.monotonic()
+            if seconds_left <= 0:
+                break
+            client.settimeout(seconds_left)
+            chunk = client.recv(65536)
+            if not chunk:
+                break
+            received += chunk
+    except OSError:
+        pass
+    finally:
+        client.settimeout(None)
+    return received
+
+
+def client_hello_server_name(record: bytes) -> str | None:
+    """The host name (SNI) that a TLS ClientHello record names, or None when it names none or the
+    record is not a whole ClientHello."""
+    try:
+        if record[0] != TLS_HANDSHAKE_RECORD_TYPE or record[5] != TLS_CLIENT_HELLO_TYPE:
+            return None
+        # handshake header (4), client version (2), random (32), then three length-prefixed fields
+        position = TLS_RECORD_HEADER_BYTES + 4 + 2 + 32
+        position += 1 + record[position]  # session id
+        position += 2 + int.from_bytes(record[position : position + 2], "big")  # cipher suites
+        position += 1 + record[position]  # compression methods
+        extensions_end = position + 2 + int.from_bytes(record[position : position + 2], "big")
+        position += 2
+        while position + 4 <= extensions_end:
+            extension_type = int.from_bytes(record[position : position + 2], "big")
+            extension_bytes = int.from_bytes(record[position + 2 : position + 4], "big")
+            position += 4
+            if extension_type == TLS_SERVER_NAME_EXTENSION:
+                # list length (2), name type (1), name length (2), name
+                if record[position + 2] != TLS_HOST_NAME_TYPE:
+                    return None
+                name_bytes = int.from_bytes(record[position + 3 : position + 5], "big")
+                name = record[position + 5 : position + 5 + name_bytes]
+                if len(name) != name_bytes:
+                    return None
+                return name.decode("ascii")
+            position += extension_bytes
+    except (IndexError, UnicodeDecodeError):
+        return None
+    return None
+
+
+def server_name_problem(host: str, first_bytes: bytes) -> str | None:
+    """Why a tunnel to a host name must not carry these first bytes, or None when they may pass.
+
+    A TLS connection must name the CONNECT host as its server, so that a listed name on a shared
+    CDN cannot carry a connection to another site there. Other protocols pass unchanged.
+    """
+    if not first_bytes or first_bytes[0] != TLS_HANDSHAKE_RECORD_TYPE:
+        return None
+    server_name = client_hello_server_name(first_bytes)
+    if server_name is None:
+        return "TLS without a readable server name"
+    if server_name.lower().rstrip(".") == host.rstrip("."):
+        return None
+    shown_name = server_name if CONNECT_HOST_REGEX.fullmatch(server_name.lower()) else "-"
+    return f"TLS server name {shown_name} does not match"
+
+
+def is_ip_literal(host: str) -> bool:
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return True
+
+
+def relay_one_way(source: socket.socket, destination: socket.socket) -> None:
+    try:
+        while chunk := source.recv(65536):
+            destination.sendall(chunk)
+    except OSError:
+        pass
+    finally:
+        with contextlib.suppress(OSError):
+            destination.shutdown(socket.SHUT_WR)
+
+
+def relay_both_ways(first: socket.socket, second: socket.socket) -> None:
+    second_to_first = threading.Thread(target=relay_one_way, args=(second, first), daemon=True)
+    second_to_first.start()
+    relay_one_way(first, second)
+    second_to_first.join()
+
+
+def handle_client(
+    client: socket.socket,
+    app_dir: Path,
+    is_log_only: bool,
+    open_upstream: Callable[[str, int], socket.socket],
+) -> None:
+    """Serve one sandbox connection: check the CONNECT request, then relay bytes both ways."""
+    with client:
+        client.settimeout(TIMEOUT_SECONDS)
+        received = read_request_head(client)
+        if received is None:
+            reply_and_log(client, app_dir, b"403 Forbidden", "refused", "-", 0, "malformed request")
+            return
+        request_head, _, early_bytes = received.partition(b"\r\n\r\n")
+        if request_head.split(b" ", 1)[0] != b"CONNECT":
+            reply_and_log(client, app_dir, b"405 Method Not Allowed", "refused", "-", 0, "method not allowed")
+            return
+        host_and_port = parse_connect_request(request_head + b"\r\n\r\n")
+        if host_and_port is None:
+            reply_and_log(client, app_dir, b"403 Forbidden", "refused", "-", 0, "malformed request")
+            return
+        host, port = host_and_port
+        decision = decide_connect(
+            host, port, load_allowlist(app_dir / "allowed-domains"), resolve_addresses, is_log_only
+        )
+        if not decision.is_allowed:
+            reply_and_log(client, app_dir, b"403 Forbidden", "refused", host, port, decision.reason)
+            return
+        try:
+            upstream = open_upstream(decision.connect_address, port)
+        except OSError as error:
+            reply_and_log(client, app_dir, b"502 Bad Gateway", "refused", host, port, f"connect failed: {error}")
+            return
+        with upstream:
+            try:
+                client.sendall(b"HTTP/1.1 200 Connection established\r\n\r\n")
+            except OSError:
+                return
+            first_bytes = read_first_bytes(client, early_bytes)
+            problem = None if is_ip_literal(host) else server_name_problem(host, first_bytes)
+            if problem and not is_log_only:
+                write_log_line_if_possible(app_dir, "refused", host, port, problem)
+                return
+            reason = f"{decision.reason}, {problem}" if problem else decision.reason
+            try:
+                write_log_line(app_dir, "allowed", host, port, reason)
+            except OSError:
+                # nothing passes that cannot be logged
+                return
+            if first_bytes:
+                upstream.sendall(first_bytes)
+            relay_both_ways(client, upstream)
+
+
+def reply_and_log(
+    client: socket.socket, app_dir: Path, status: bytes, verdict: str, host: str, port: int, reason: str
+) -> None:
+    write_log_line_if_possible(app_dir, verdict, host, port, reason)
+    with contextlib.suppress(OSError):
+        client.sendall(b"HTTP/1.1 " + status + b"\r\n\r\n")
+
+
+def refuse_busy(client: socket.socket, app_dir: Path, reason: str) -> None:
+    """Answer 503, log the reason and close the client."""
+    with client:
+        reply_and_log(client, app_dir, b"503 Service Unavailable", "refused", "-", 0, reason)
+
+
+def start_client_thread(
+    client: socket.socket, app_dir: Path, is_log_only: bool, client_slots: threading.Semaphore
+) -> None:
+    """Serve the client in its own thread, or refuse it with 503 when every slot is in use."""
+    if not client_slots.acquire(blocking=False):
+        refuse_busy(client, app_dir, "too many connections")
+        return
+
+    def serve_and_release() -> None:
+        try:
+            handle_client(client, app_dir, is_log_only, open_upstream_socket)
+        finally:
+            client_slots.release()
+
+    try:
+        threading.Thread(target=serve_and_release, daemon=True).start()
+    except (RuntimeError, OSError):
+        client_slots.release()
+        refuse_busy(client, app_dir, "cannot start thread")
+
+
+def serve(app_dir: Path, socket_path: Path, is_log_only: bool) -> None:
+    """Listen on a unix socket that only the owner can use; one thread per connection, up to a limit."""
+    socket_path.unlink(missing_ok=True)
+    listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    previous_umask = os.umask(0o177)
+    try:
+        listener.bind(str(socket_path))
+    finally:
+        os.umask(previous_umask)
+    socket_path.chmod(0o600)
+    listener.listen(64)
+    client_slots = threading.BoundedSemaphore(MAX_CLIENT_THREADS)
+    while True:
+        client, _ = listener.accept()
+        start_client_thread(client, app_dir, is_log_only, client_slots)
+
+
+@dataclass(frozen=True)
+class LinkRoute:
+    destination: str  # "host-browser" or "sandbox-browser"
+    callback_port: int | None
+
+
+def find_callback_port(url: str) -> int | None:
+    """The local port a sign-in page asks to be sent back to (its `redirect_uri`), or None.
+
+    Only a plain `http` address on this machine (`localhost`, `127.0.0.1` or `::1`) with a port of
+    1024 or more counts; anything else, such as `localhost.evil.com`, gives None.
+    """
+    try:
+        query = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)
+        redirect_uris = query.get("redirect_uri")
+        if not redirect_uris:
+            return None
+        redirect = urllib.parse.urlsplit(redirect_uris[0])
+        port = redirect.port
+    except ValueError:
+        return None
+    if redirect.scheme != "http" or redirect.hostname not in CALLBACK_HOSTNAMES:
+        return None
+    if port is None or not MIN_CALLBACK_PORT <= port <= 65535:
+        return None
+    return port
+
+
+def plain_https_host(url: str) -> str | None:
+    """The lower-case host of an `https` link whose authority is plain, else None.
+
+    A plain authority is a host name with an optional port and nothing else: no `\\` (a browser
+    reads it as `/`, a Python parser does not), no `@`, `%`, control or non-ASCII character. The
+    host named this way is the one the browser will contact, whatever parser reads the link.
+    """
+    if not url.isascii() or not url.isprintable() or "\\" in url or " " in url:
+        return None
+    if url[:8].lower() != "https://":
+        return None
+    authority = url[8:].split("/", 1)[0].split("?", 1)[0].split("#", 1)[0].lower()
+    if not LINK_AUTHORITY_REGEX.fullmatch(authority):
+        return None
+    return authority.split(":", 1)[0]
+
+
+def route_link(url: str, link_host_patterns: list[str]) -> LinkRoute:
+    """Where a link opens: an `https` link with a plain authority to a listed host goes to the host browser, the rest stays in the sandbox."""
+    hostname = plain_https_host(url)
+    if hostname is None:
+        return LinkRoute("sandbox-browser", None)
+    if not any(host_matches(host_pattern, hostname) for host_pattern in link_host_patterns):
+        return LinkRoute("sandbox-browser", None)
+    return LinkRoute("host-browser", find_callback_port(url))
+
+
+def run_route_link(app_dir: Path, url: str) -> None:
+    """Print `host <port>`, `host -` or `sandbox -` for a link, and log the host and port only."""
+    link_targets = load_allowlist(app_dir / "link-domains")
+    link_host_patterns = [target.host_pattern for target in link_targets if not target.is_ip_address]
+    route = route_link(url, link_host_patterns)
+    try:
+        hostname = urllib.parse.urlsplit(url).hostname or "-"
+    except ValueError:
+        hostname = "-"
+    if not CONNECT_HOST_REGEX.fullmatch(hostname):
+        hostname = "-"
+    is_host_browser = route.destination == "host-browser"
+    write_log_line(
+        app_dir, "link-host" if is_host_browser else "link-sandbox", hostname, route.callback_port or 0, "-"
+    )
+    print(("host" if is_host_browser else "sandbox"), route.callback_port or "-")
+
+
+def is_process_running(pid: int) -> bool:
+    """Whether the pid is a live process; a finished process that nobody has reaped yet counts as gone."""
+    try:
+        stat_text = Path(f"/proc/{pid}/stat").read_text()
+    except OSError:
+        return False
+    return stat_text.rpartition(")")[2].split()[0] != "Z"
+
+
+def stop_previous_forwarder(pid_file: Path) -> None:
+    """Stop the forwarder whose pid the file holds, if that pid is still a forwarder."""
+    try:
+        previous_pid = int(pid_file.read_text())
+        command_line = Path(f"/proc/{previous_pid}/cmdline").read_bytes()
+    except (OSError, ValueError):
+        return
+    if b"forward-callback" not in command_line:
+        return
+    with contextlib.suppress(OSError):
+        os.kill(previous_pid, signal.SIGTERM)
+    for _ in range(50):
+        if not is_process_running(previous_pid):
+            return
+        time.sleep(0.1)
+
+
+def listen_on_loopback(port: int) -> list[socket.socket]:
+    """Listening sockets on 127.0.0.1 and [::1] for the port; an address that cannot be bound is skipped."""
+    listeners = []
+    for family, address in ((socket.AF_INET, "127.0.0.1"), (socket.AF_INET6, "::1")):
+        listener = None
+        try:
+            listener = socket.socket(family, socket.SOCK_STREAM)
+            listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            listener.bind((address, port))
+            listener.listen(8)
+        except OSError:
+            if listener is not None:
+                listener.close()
+            continue
+        listeners.append(listener)
+    return listeners
+
+
+def pass_connection_into_sandbox(connection: socket.socket, app_dir: Path, sandbox_pid: int, port: int) -> None:
+    """Join the sandbox's network namespace and relay the connection to the same port there.
+
+    nsenter joins the user namespace that owns the network namespace, not the user namespace of the
+    sandbox process: with bwrap --disable-userns that process runs in a nested user namespace, which
+    has no rights over the network namespace.
+    The connection is closed here whether or not the relay starts; a failure to start is logged.
+    """
+    namespace_descriptors = []
+    try:
+        network_namespace = os.open(f"/proc/{sandbox_pid}/ns/net", os.O_RDONLY)
+        namespace_descriptors.append(network_namespace)
+        owner_user_namespace = fcntl.ioctl(network_namespace, NS_GET_USERNS)
+        namespace_descriptors.append(owner_user_namespace)
+        command = [
+            "nsenter", f"--user=/proc/self/fd/{owner_user_namespace}",
+            f"--net=/proc/self/fd/{network_namespace}", "--preserve-credentials",
+            "socat", "STDIO", f"TCP:127.0.0.1:{port}",
+        ]
+        process = subprocess.Popen(
+            command, stdin=connection, stdout=connection, pass_fds=namespace_descriptors
+        )
+    except OSError as error:
+        write_log_line_if_possible(app_dir, "refused", "127.0.0.1", port, f"forward failed: {error}")
+        return
+    finally:
+        connection.close()
+        for descriptor in namespace_descriptors:
+            os.close(descriptor)
+    threading.Thread(target=process.wait, daemon=True).start()
+
+
+def forward_callback(app_dir: Path, sandbox_pid: int, port: int, seconds: int) -> None:
+    """Pass sign-in callbacks that reach this port on the host into the sandbox, for a limited time.
+
+    A new forwarder stops the previous one. It ends after `seconds` or when the sandbox is gone.
+    """
+    pid_file = app_dir / ".callback-forwarder.pid"
+    stop_previous_forwarder(pid_file)
+    listeners = listen_on_loopback(port)
+    if not listeners:
+        write_log_line(app_dir, "refused", "127.0.0.1", port, "port busy")
+        sys.exit(1)
+    pid_file.write_text(str(os.getpid()))
+    selector = selectors.DefaultSelector()
+    for listener in listeners:
+        selector.register(listener, selectors.EVENT_READ)
+    end_time = time.monotonic() + seconds
+    try:
+        while time.monotonic() < end_time and Path(f"/proc/{sandbox_pid}").exists():
+            for key, _ in selector.select(timeout=1):
+                try:
+                    connection, _ = key.fileobj.accept()
+                except OSError:
+                    continue
+                pass_connection_into_sandbox(connection, app_dir, sandbox_pid, port)
+    finally:
+        for listener in listeners:
+            listener.close()
+        with contextlib.suppress(OSError):
+            if pid_file.read_text() == str(os.getpid()):
+                pid_file.unlink()
+
+
+def callback_port_argument(text: str) -> int:
+    """A command-line port from MIN_CALLBACK_PORT to 65535."""
+    port = parse_port(text)
+    if port is None or port < MIN_CALLBACK_PORT:
+        raise argparse.ArgumentTypeError(f"not a port from {MIN_CALLBACK_PORT} to 65535: {text}")
+    return port
+
+
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(prog="sandbox-net")
+    subcommands = parser.add_subparsers(dest="command", required=True)
+    proxy_parser = subcommands.add_parser("proxy", help="run the filtering proxy")
+    proxy_parser.add_argument("app_dir", type=Path)
+    proxy_parser.add_argument("socket_path", type=Path)
+    proxy_parser.add_argument("--log-only", action="store_true", help="allow public names on port 443")
+    route_link_parser = subcommands.add_parser("route-link", help="decide where a link opens")
+    route_link_parser.add_argument("app_dir", type=Path)
+    route_link_parser.add_argument("url")
+    forward_parser = subcommands.add_parser("forward-callback", help="pass a sign-in callback into the sandbox")
+    forward_parser.add_argument("app_dir", type=Path)
+    forward_parser.add_argument("sandbox_pid", type=int)
+    forward_parser.add_argument("port", type=callback_port_argument)
+    forward_parser.add_argument("--seconds", type=int, default=300)
+    arguments = parser.parse_args(argv)
+    if arguments.command == "route-link":
+        run_route_link(arguments.app_dir, arguments.url)
+    elif arguments.command == "forward-callback":
+        forward_callback(arguments.app_dir, arguments.sandbox_pid, arguments.port, arguments.seconds)
+    else:
+        serve(arguments.app_dir, arguments.socket_path, arguments.log_only)
+
+
+if __name__ == "__main__":
+    main()

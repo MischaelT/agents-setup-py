@@ -1,0 +1,189 @@
+#!/usr/bin/env bash
+# VPN kill switch: block all outgoing traffic that does not go through the
+# WireGuard tunnel. LAN, Docker bridges and DHCP stay allowed.
+#
+# Usage: sudo killswitch on|off|status|bypass-on|install-bypass|install|uninstall
+#   on         load the block now
+#   off        remove the block now (it comes back at next boot if installed)
+#   status     show whether the block is loaded
+#   bypass-on  load only the bypass rules (see below), no block
+#   install-bypass  set up the bypass and load its rules at every boot, no block
+#   install    install-bypass, plus load the block at every boot
+#   uninstall  remove both boot services, the bypass rules and the installed copy
+#
+# Apps started with the novpn launcher run in the group $bypass_group. Their
+# traffic leaves outside the tunnel, with the kill switch on or off. The bypass
+# rules have their own boot service, so disabling the kill switch keeps them.
+#
+# The tunnel must use a fixed fwmark that matches tunnel_fwmark:
+#   nmcli connection modify wg0 wireguard.fwmark 0x52066
+set -euo pipefail
+
+tunnel_iface="wg0"
+tunnel_fwmark="0x52066"
+table_name="killswitch"
+install_path="/usr/local/sbin/killswitch"
+unit_path="/etc/systemd/system/killswitch.service"
+bypass_unit_path="/etc/systemd/system/vpnbypass.service"
+bypass_group="novpn"
+bypass_table="vpnbypass"
+bypass_launcher_path="/usr/local/bin/novpn"
+
+# Empty until "install-bypass" has created the group.
+bypass_gid() { getent group "$bypass_group" | cut -d: -f3 || true; }
+
+ruleset() {
+  local gid bypass_accept=""
+  gid=$(bypass_gid)
+  [[ -n "$gid" ]] && bypass_accept="meta skgid $gid accept"
+  cat <<EOF
+table inet $table_name {
+  chain output {
+    type filter hook output priority filter; policy drop;
+    oifname "lo" accept
+    oifname "$tunnel_iface" accept
+    # WireGuard's own encrypted packets to the VPN server
+    meta mark $tunnel_fwmark accept
+    # Apps started with novpn (line is empty when the group does not exist)
+    $bypass_accept
+    # DHCP, to keep the Wi-Fi/Ethernet lease
+    udp sport 68 udp dport 67 accept
+    # LAN, Docker bridges and local discovery; 10.0.0.0/8 left out (VPN range)
+    ip daddr { 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/4 } accept
+    ip6 daddr { fe80::/10, ff00::/8 } accept
+  }
+}
+EOF
+}
+
+# Routes the bypass group's traffic outside the tunnel. Prints nothing when
+# the group does not exist, so a missing group cannot stop the kill switch
+# from loading.
+bypass_ruleset() {
+  local gid
+  gid=$(bypass_gid)
+  [[ -n "$gid" ]] || return 0
+  cat <<EOF
+table inet $bypass_table {}
+delete table inet $bypass_table
+table inet $bypass_table {
+  chain leave_tunnel {
+    type route hook output priority mangle; policy accept;
+    # The tunnel's own mark makes the kernel route a packet outside the tunnel
+    meta skgid $gid oifname "$tunnel_iface" meta mark set $tunnel_fwmark
+  }
+  chain fix_source_address {
+    type nat hook postrouting priority srcnat; policy accept;
+    # Rerouted packets still carry the tunnel's source address
+    meta skgid $gid meta mark $tunnel_fwmark masquerade
+  }
+}
+EOF
+}
+
+is_on() { nft list table inet "$table_name" >/dev/null 2>&1; }
+
+turn_on() {
+  # Create-then-delete makes the replace atomic whether or not the table exists.
+  nft -f - <<EOF
+table inet $table_name {}
+delete table inet $table_name
+$(ruleset)
+$(bypass_ruleset)
+EOF
+  echo "Kill switch on."
+}
+
+turn_bypass_on() {
+  nft -f - <<EOF
+$(bypass_ruleset)
+EOF
+  echo "Bypass rules loaded."
+}
+
+turn_off() {
+  is_on && nft delete table inet "$table_name"
+  echo "Kill switch off."
+}
+
+install_bypass_service() {
+  local launcher_source
+  launcher_source="$(dirname "$0")/novpn"
+  getent group "$bypass_group" >/dev/null || groupadd --system "$bypass_group"
+  [[ -n "${SUDO_USER:-}" ]] && usermod -aG "$bypass_group" "$SUDO_USER"
+  [[ -f "$launcher_source" ]] && install -m 755 "$launcher_source" "$bypass_launcher_path"
+  install -m 755 "$0" "$install_path"
+  cat >"$bypass_unit_path" <<EOF
+[Unit]
+Description=Route group $bypass_group outside $tunnel_iface
+DefaultDependencies=no
+Before=network-pre.target
+Wants=network-pre.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=$install_path bypass-on
+
+[Install]
+WantedBy=sysinit.target
+EOF
+  systemctl daemon-reload
+  systemctl enable --now vpnbypass.service
+  # The service may already be running with older rules.
+  turn_bypass_on
+  echo "Installed. Bypass rules load at every boot."
+}
+
+install_service() {
+  install_bypass_service
+  cat >"$unit_path" <<EOF
+[Unit]
+Description=VPN kill switch (block traffic outside $tunnel_iface)
+DefaultDependencies=no
+Before=network-pre.target shutdown.target
+Wants=network-pre.target
+Conflicts=shutdown.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=$install_path on
+ExecStop=$install_path off
+
+[Install]
+WantedBy=sysinit.target
+EOF
+  systemctl daemon-reload
+  systemctl enable --now killswitch.service
+  # The service may already be running with older rules.
+  turn_on
+  echo "Installed. Kill switch loads at every boot."
+}
+
+uninstall_service() {
+  systemctl disable --now killswitch.service vpnbypass.service 2>/dev/null || true
+  nft delete table inet "$bypass_table" 2>/dev/null || true
+  rm -f "$unit_path" "$bypass_unit_path" "$install_path" "$bypass_launcher_path"
+  systemctl daemon-reload
+  echo "Uninstalled."
+}
+
+if [[ $EUID -ne 0 ]]; then
+  echo "Run as root: sudo $0 ${1:-}" >&2
+  exit 1
+fi
+
+case "${1:-}" in
+  on) turn_on ;;
+  off) turn_off ;;
+  status) is_on && echo "Kill switch on." || echo "Kill switch off." ;;
+  bypass-on) turn_bypass_on ;;
+  install-bypass) install_bypass_service ;;
+  install) install_service ;;
+  uninstall) uninstall_service ;;
+  *)
+    echo "Usage: sudo $0 on|off|status|bypass-on|install-bypass|install|uninstall" >&2
+    exit 1
+    ;;
+esac

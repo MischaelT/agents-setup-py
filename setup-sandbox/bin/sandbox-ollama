@@ -1,0 +1,143 @@
+#!/bin/bash
+# Usage: sandbox-ollama [--net-log]
+# Runs "ollama serve" in its own bubblewrap sandbox, in the foreground; Ctrl+C stops it. Programs
+# on the host use it at localhost:11434, as they would use any Ollama. Experimental.
+#
+# The sandbox has its own home, ~/.sandbox/ollama/home, where the models are. It sees none of your
+# folders, no display and no session bus. It has no network of its own: model downloads go through
+# the filtering proxy ~/bin/sandbox-net, limited to ~/.sandbox/ollama/allowed-domains.
+#   --net-log  the proxy logs what it would block and lets it pass
+set -euo pipefail
+
+port=11434
+# one year: the forwarder ends earlier, when the sandbox does
+forwarder_seconds=31536000
+sandbox_net="$HOME/bin/sandbox-net"
+
+fail() {
+  echo "sandbox-ollama: $1" >&2
+  exit 1
+}
+
+proxy_options=()
+if [ "$#" -eq 1 ] && [ "$1" = --net-log ]; then
+  proxy_options=(--log-only)
+elif [ "$#" -ne 0 ]; then
+  echo "Usage: sandbox-ollama [--net-log]" >&2
+  exit 2
+fi
+
+for program in ollama bwrap socat nsenter python3; do
+  command -v "$program" > /dev/null || fail "needs $program"
+done
+[ -x "$sandbox_net" ] || fail "needs $sandbox_net"
+
+app_dir="$HOME/.sandbox/ollama"
+mkdir -p "$app_dir/home"
+
+# One server at a time. The programs started below close this descriptor (9>&-), so the lock ends
+# with this script.
+exec 9> "$app_dir/.lock"
+flock -n 9 || fail "already runs"
+
+# Both loopback addresses: the forwarder needs only one of them, so on its own it would share the
+# port with another Ollama without a word.
+for address in 127.0.0.1 ::1; do
+  if (exec 3<> "/dev/tcp/$address/$port") 2> /dev/null; then
+    fail "port $port is in use. The Ollama installer's service: sudo systemctl disable --now ollama"
+  fi
+done
+
+proxy_pid=""
+bwrap_pid=""
+forwarder_pid=""
+# the app folder is never mounted in a sandbox, so it can hold the socket without a runtime folder
+proxy_socket="${XDG_RUNTIME_DIR:-$app_dir}/sandbox-ollama-net.$$"
+trap 'kill ${bwrap_pid:+"$bwrap_pid"} ${forwarder_pid:+"$forwarder_pid"} ${proxy_pid:+"$proxy_pid"} 2> /dev/null; rm -f "$proxy_socket"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+"$sandbox_net" proxy "$app_dir" "$proxy_socket" "${proxy_options[@]}" 9>&- &
+proxy_pid=$!
+for _ in $(seq 50); do
+  [ -S "$proxy_socket" ] && break
+  sleep 0.1
+done
+[ -S "$proxy_socket" ] || fail "the network proxy did not start"
+
+bwrap_args=(
+  --unshare-all --die-with-parent --new-session
+  --clearenv
+
+  # no user namespaces inside: each one opens kernel code to the server. Ollama needs none.
+  # bwrap refuses --disable-userns without --unshare-user; --unshare-all only tries one.
+  --unshare-user --disable-userns
+
+  # system files, read-only; /dev/dri is the graphics processor
+  --ro-bind /usr /usr
+  --symlink usr/bin /bin --symlink usr/sbin /sbin
+  --symlink usr/lib /lib --symlink usr/lib64 /lib64
+  --ro-bind /etc /etc
+  --ro-bind /sys /sys
+  --proc /proc --dev /dev --tmpfs /tmp
+  --dev-bind-try /dev/dri /dev/dri
+
+  --bind "$app_dir/home" "$HOME"
+  --bind "$proxy_socket" /tmp/net-proxy
+  --chdir "$HOME"
+
+  # the only environment variables the server gets; HTTP_PROXY stays unset, because Ollama warns
+  # that it can break its clients
+  --setenv HOME "$HOME"
+  --setenv PATH /usr/local/bin:/usr/bin:/bin
+  --setenv LANG "${LANG:-C.UTF-8}"
+  --setenv OLLAMA_HOST "127.0.0.1:$port"
+  --setenv OLLAMA_NO_CLOUD 1
+  --setenv HTTPS_PROXY http://127.0.0.1:3128
+  --setenv NO_PROXY "localhost,127.0.0.1,::1"
+)
+
+# NVIDIA (CUDA) and AMD (ROCm) need device nodes of their own besides /dev/dri
+for gpu_device in /dev/kfd /dev/nvidiactl /dev/nvidia-uvm /dev/nvidia-uvm-tools /dev/nvidia[0-9]*; do
+  if [ -e "$gpu_device" ]; then
+    bwrap_args+=(--dev-bind "$gpu_device" "$gpu_device")
+  fi
+done
+
+# inside: socat passes the proxy port on to the socket of the proxy on the host
+start_server='socat TCP-LISTEN:3128,bind=127.0.0.1,fork,reuseaddr UNIX-CONNECT:/tmp/net-proxy &
+exec ollama serve'
+
+# sandbox-stop reads this file; an old one must not be read before bwrap writes the new one
+info_file="$app_dir/.bwrap-info.json"
+: > "$info_file"
+bwrap --info-fd 3 "${bwrap_args[@]}" sh -c "$start_server" 3> "$info_file" 9>&- &
+bwrap_pid=$!
+sandbox_pid=""
+for _ in $(seq 50); do
+  sandbox_pid=$(grep -o '"child-pid": *[0-9]*' "$info_file" | grep -o '[0-9]*$' || true)
+  [ -n "$sandbox_pid" ] && break
+  sleep 0.1
+done
+[ -n "$sandbox_pid" ] || fail "the sandbox did not start"
+
+# the way in: the forwarder passes this port on the host into the sandbox; its pid file says that
+# it listens
+forwarder_pid_file="$app_dir/.callback-forwarder.pid"
+"$sandbox_net" forward-callback "$app_dir" "$sandbox_pid" "$port" --seconds "$forwarder_seconds" 9>&- &
+forwarder_pid=$!
+listening=false
+for _ in $(seq 50); do
+  if [ "$(cat "$forwarder_pid_file" 2> /dev/null || true)" = "$forwarder_pid" ]; then
+    listening=true
+    break
+  fi
+  kill -0 "$forwarder_pid" 2> /dev/null || break
+  sleep 0.1
+done
+$listening || fail "the port forwarder did not start, see $app_dir/network.log"
+
+echo "sandbox-ollama: listening on localhost:$port"
+server_status=0
+wait "$bwrap_pid" || server_status=$?
+exit "$server_status"

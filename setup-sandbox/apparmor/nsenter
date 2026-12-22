@@ -1,0 +1,10 @@
+abi <abi/4.0>,
+include <tunables/global>
+
+# Lets /usr/bin/nsenter join the user and network namespaces of a sandbox when
+# kernel.apparmor_restrict_unprivileged_userns=1 (needed by sandbox-net forward-callback).
+profile nsenter /usr/bin/nsenter flags=(unconfined) {
+  userns,
+
+  include if exists <local/nsenter>
+}

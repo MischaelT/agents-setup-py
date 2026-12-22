@@ -1,0 +1,56 @@
+#!/bin/bash
+# Usage: sandbox-stop <app-name> [command [args...]]
+# Stops the sandbox <app-name> and every process in it. Run it on the host, not inside a sandbox.
+# With a command, runs it on the host after the stop, outside any sandbox (the "Quit sandbox"
+# menu entry uses this to open the normal, unsandboxed app).
+# A program started without --tray shows no tray icon. If it hides on close, it keeps running with
+# no way to quit it. This is that way.
+# Only SIGKILL from outside reaches the first process of a PID namespace, and when that process
+# dies the kernel kills the rest of the namespace.
+set -euo pipefail
+
+[ $# -ge 1 ] || { echo "Usage: ${0##*/} <app-name> [command [args...]]" >&2; exit 2; }
+
+app_name=$1
+shift
+# the same names as sandbox-app; the name becomes part of paths
+case "$app_name" in
+  '' | [!A-Za-z0-9]* | *[!A-Za-z0-9._-]*) echo "${0##*/}: not an app name: $app_name" >&2; exit 2 ;;
+esac
+app_dir="$HOME/.sandbox/$app_name"
+info_file="$app_dir/.bwrap-info.json"
+
+sandbox_pid=""
+if [ -s "$info_file" ]; then
+  sandbox_pid=$(grep -o '"child-pid": *[0-9]*' "$info_file" | grep -o '[0-9]*$' || true)
+fi
+
+# The info file outlives the sandbox, so its pid can be stale or reused by another program.
+# Kill only a bwrap process that was started with this sandbox's fake home.
+is_this_sandbox() {
+  [ -n "$sandbox_pid" ] && [ -r "/proc/$sandbox_pid/cmdline" ] || return 1
+  [ "$(cat "/proc/$sandbox_pid/comm")" = bwrap ] || return 1
+  tr '\0' '\n' < "/proc/$sandbox_pid/cmdline" | grep -qxF "$app_dir/home"
+}
+
+# A zombie has already ended: only its parent has not collected it yet.
+has_ended() {
+  [ ! -d "/proc/$sandbox_pid" ] || grep -qs '^State:[[:space:]]*Z' "/proc/$sandbox_pid/status"
+}
+
+if is_this_sandbox; then
+  kill -KILL "$sandbox_pid"
+  # a command that starts the same sandbox again must not find the dying one
+  for _ in $(seq 50); do
+    has_ended && break
+    sleep 0.1
+  done
+  has_ended || { echo "$app_name: the sandbox did not stop" >&2; exit 1; }
+  echo "$app_name: stopped"
+else
+  echo "$app_name: not running"
+fi
+
+if [ $# -gt 0 ]; then
+  exec "$@"
+fi

@@ -1,0 +1,15 @@
+#!/bin/bash
+# Usage: sandbox-ssh-askpass <prompt>
+# Asks the user on the host whether the sandbox $SANDBOX_APP may sign with an SSH key.
+# ssh-add -c makes the agent run this program before every use of the key, with the question as
+# the argument. Exit 0 only when the user clicks yes; no answer within 120 seconds counts as no.
+set -euo pipefail
+
+prompt=${1:-}
+# the dialog text is markup, so a key comment with & < > must not be read as tags
+prompt=${prompt//&/'&amp;'}
+prompt=${prompt//</'&lt;'}
+prompt=${prompt//>/'&gt;'}
+
+# zenity exits 1 for no and 5 for a timeout: both mean no
+zenity --question --timeout=120 --text="Sandbox ${SANDBOX_APP:-?}: $prompt" || exit 1

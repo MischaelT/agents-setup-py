@@ -3,37 +3,60 @@
 Make this machine's AI-agent skills, plugins and global instructions match one file, `manifest.yaml`.
 Works on Linux, macOS and Windows.
 
+## Repo map
+
+| Path | What it holds |
+|---|---|
+| `agents_setup/` | The `agents-setup` command (Python package). |
+| `manifest.yaml` | What `agents-setup` installs: skills, plugins, tools, instructions. |
+| `config/` | Global agent instructions (`claude/CLAUDE.md`, `codex/AGENTS.md`) that `agents-setup` links into place. |
+| `skills/`, `vendor/` | Local and vendored skills and plugin marketplaces the manifest points to. |
+| `state/` | Per-user state for skills; git-ignored. |
+| `setup-sandbox/` | Separate tool: bubblewrap sandbox for VS Code and the Claude and ChatGPT apps (Linux). See [its README](setup-sandbox/README.md). |
+| `setup-vpn/` | Separate tool: WireGuard VPN with a kill switch (Linux). See [its README](setup-vpn/README.md). |
+| `tests/` | `agents-setup/` and `sandbox/` test suites; shared fixtures in `conftest.py` and fake CLIs in `fakes/`. |
+| `docs/` | Design specs and plans. See [docs/README.md](docs/README.md). |
+
 ## Install
 
 Requires **Python 3.13+** and **git**. Install it **in editable mode from a clone** (the default `--root` is the checkout, so
 `manifest.yaml`, `skills/` and `vendor/` are read from the folder you cloned).
 
-### macOS (Homebrew)
-Homebrew's Python is "externally managed" (PEP 668), so a plain `pip install -e .` fails with `externally-managed-environment`,
-and even where it works the `agents-setup` script may land in a folder that is not on `PATH` (`zsh: command not found: agents-setup`).
-Use `pipx`, which isolates the tool and puts it on `PATH`:
+### Recommended: virtualenv (Linux, macOS, Windows)
+A venv inside the clone keeps the tool and its dependencies out of the system Python and needs no extra tools.
+It also works where the system Python is "externally managed" (PEP 668, for example Homebrew), where a plain
+`pip install -e .` fails with `externally-managed-environment`.
 
+macOS: install the prerequisites first with `brew install python git uv` (uv is needed by the `ruff` tool in
+`manifest.yaml`; skip what you already have).
+
+Linux / macOS:
 ```bash
-brew install python pipx git uv      # uv is needed by the `ruff` tool in manifest.yaml; skip what you already have; check: python3 --version  (3.13+)
-pipx ensurepath                       # adds ~/.local/bin to PATH
-exec zsh -l                           # reload the shell (or open a new terminal tab)
-
 git clone <this-repo-url> && cd agents-setup-py
-pipx install --editable .
-agents-setup --dry-run
-```
-
-Do not use `--break-system-packages` or `sudo pip`.
-
-### Alternative: virtualenv (any OS, no pipx)
-```bash
-python3 -m venv .venv
-.venv/bin/pip install -e .            # Windows: .venv\Scripts\pip install -e .
+python3 -m venv .venv                 # check first: python3 --version  (3.13+)
+.venv/bin/pip install -e .
 .venv/bin/agents-setup --dry-run      # or: source .venv/bin/activate, then just: agents-setup --dry-run
 ```
 
-### Linux / Windows
-`pipx install --editable .` works the same way (`python -m pip install pipx`, then `pipx ensurepath`).
+Windows (PowerShell):
+```powershell
+git clone <this-repo-url>; cd agents-setup-py
+python -m venv .venv                  # check first: python --version  (3.13+)
+.\.venv\Scripts\pip install -e .
+.\.venv\Scripts\agents-setup --dry-run  # or: .\.venv\Scripts\Activate.ps1, then just: agents-setup --dry-run
+```
+
+`agents-setup` is on `PATH` only while the venv is active. In a new terminal, activate the venv again or call it by its path.
+
+Do not use `--break-system-packages` or `sudo pip`.
+
+### Alternative: pipx (puts `agents-setup` on `PATH` for good)
+```bash
+brew install pipx                     # macOS; Linux / Windows: python -m pip install pipx
+pipx ensurepath                       # adds ~/.local/bin to PATH; then open a new terminal
+pipx install --editable .             # from the clone
+agents-setup --dry-run
+```
 
 ### Without installing
 ```bash
@@ -44,9 +67,9 @@ python3 -m venv .venv && .venv/bin/pip install pyyaml
 ### Troubleshooting
 | Symptom | Fix |
 |---|---|
-| `zsh: command not found: agents-setup` | Run `pipx ensurepath`, then open a new terminal. Check with `which agents-setup`. With a venv, call `.venv/bin/agents-setup` or activate it. |
-| `error: externally-managed-environment` | Use `pipx` or a venv (above), not system `pip`. |
-| `requires a different Python` / needs `>=3.13` | `brew install python`, then `pipx install --force --python python3.13 --editable .` (use the version you have, 3.13 or newer). |
+| `zsh: command not found: agents-setup` | With a venv, call `.venv/bin/agents-setup` or activate it. With pipx, run `pipx ensurepath`, then open a new terminal. Check with `which agents-setup`. |
+| `error: externally-managed-environment` | Use a venv or `pipx` (above), not system `pip`. |
+| `requires a different Python` / needs `>=3.13` | Install a newer Python (`brew install python` on macOS). Venv: `rm -rf .venv && python3.13 -m venv .venv`, then reinstall. pipx: `pipx install --force --python python3.13 --editable .` (use the version you have, 3.13 or newer). |
 | `no such file or directory: env/bin/agents-setup` | The venv exists but the package was never installed into it (creating a venv does not install anything). Run `env/bin/pip install -e .` from the repo folder (use your venv's folder name), then retry. |
 | `failed: tool ruff` (or any `tool:` entry) | The tool's `run:` command failed; the one in `manifest.yaml` uses `uv`. `brew install uv`, then re-run `agents-setup` (failed tools are retried; successful ones are not). Remove the entry from `tools:` if you don't want it. |
 | `git: command not found` | `xcode-select --install` or `brew install git`. |

@@ -1,0 +1,30 @@
+#!/bin/bash
+# Usage: sandbox-ssh-add <app-name> <keyfile> [server...]
+# Adds an SSH key to the agent of the running sandbox <app-name> (started with --ssh-agent).
+# The key is added with -c, so the agent asks for approval before each use. Run it on the host.
+# With servers (for example github.com), the key works only for them: ssh-add -h, which needs
+# OpenSSH 8.9 or newer on the host, and each server in ~/.ssh/known_hosts.
+set -euo pipefail
+
+[ $# -ge 2 ] || { echo "Usage: ${0##*/} <app-name> <keyfile> [server...]" >&2; exit 2; }
+
+app_name=$1
+key_file=$2
+shift 2
+# the same names as sandbox-app; the name becomes part of a path
+case "$app_name" in
+  '' | [!A-Za-z0-9]* | *[!A-Za-z0-9._-]*) echo "${0##*/}: not an app name: $app_name" >&2; exit 2 ;;
+esac
+agent_socket="$XDG_RUNTIME_DIR/sandbox-$app_name-ssh-agent"
+
+[ -e "$agent_socket" ] || {
+  echo "${0##*/}: no running sandbox \"$app_name\" with --ssh-agent" >&2
+  exit 1
+}
+
+destination_options=()
+for server in "$@"; do
+  destination_options+=(-h "$server")
+done
+
+SSH_AUTH_SOCK=$agent_socket exec ssh-add -c "${destination_options[@]}" "$key_file"
